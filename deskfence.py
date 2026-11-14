@@ -9,7 +9,8 @@ DeskFence 桌面柵欄（Windows）
 功能：
   - 從桌面／檔案總管把檔案拖進柵欄 → 移進該柵欄
   - 柵欄之間拖曳項目；拖到柵欄外面 → 放回桌面
-  - 一鍵整理桌面：依副檔名規則分類，先列出清單讓你確認，可以「復原上次整理」
+  - 一鍵整理桌面：自己的桌面＋公用桌面的圖示依副檔名規則分類（公用桌面要 UAC 一次），
+    不符合規則的放「其他」，可以「復原上次整理」
   - 雙擊標題列收合／展開、拖標題列移動（會吸附螢幕邊緣與其他柵欄）、右下角拉大小
   - 隱藏／顯示原本的桌面圖示、開機自動啟動
   - 刪除一律送資源回收筒；名稱衝突自動加 (2)，永不覆蓋
@@ -61,6 +62,7 @@ DEFAULTS = {
     "scale": 0,            # 0 = 依 DPI 自動
     "snap": 12,            # 吸附距離（像素，乘上縮放）
     "rules": DEFAULT_RULES,
+    "fallback_fence": "其他",   # 不符合任何規則的圖示放這裡；設成 "" 就保留在桌面
     "fences": [],
 }
 
@@ -129,8 +131,56 @@ def move_into(src, folder, protected=()):
             raise OSError("這是柵欄本身的存放資料夾，不能移動")
     os.makedirs(folder, exist_ok=True)
     dst = unique_dest(folder, os.path.basename(src))
-    shutil.move(src, dst)
+    move_file(src, dst)
     return dst
+
+
+def move_file(src, dst):
+    """搬移；只有跨磁碟時才用「複製＋刪除」。
+    （shutil.move 遇到「拒絕存取」也會改成複製＋刪除，結果會多出一份複本，所以不直接用。）"""
+    try:
+        os.rename(src, dst)
+    except OSError as e:
+        if getattr(e, "winerror", None) == 17 or e.errno == 18:   # 不同磁碟
+            shutil.move(src, dst)
+        else:
+            raise
+
+
+def elevated_move(pairs):
+    """用系統管理員權限搬移（公用桌面的捷徑需要）。會跳出一次 UAC。
+    pairs = [(src, dst), ...]；回傳 True 表示有執行（使用者沒按取消）。"""
+    if not IS_WIN or not pairs:
+        return False
+    import base64
+
+    def q(s):
+        return "'" + s.replace("'", "''") + "'"
+    lines = ["$ErrorActionPreference = 'Continue'"]
+    for src, dst in pairs:
+        lines.append("Move-Item -LiteralPath %s -Destination %s" % (q(src), q(dst)))
+    enc = base64.b64encode("\r\n".join(lines).encode("utf-16-le")).decode("ascii")
+    outer = ("try { Start-Process powershell -Verb RunAs -Wait -WindowStyle Hidden "
+             "-ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand','%s'; exit 0 }"
+             " catch { exit 1 }" % enc)
+    r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", outer],
+                       creationflags=0x08000000)                     # CREATE_NO_WINDOW
+    return r.returncode == 0
+
+
+def public_desktop_folder():
+    if IS_WIN:
+        try:
+            p = ctypes.c_wchar_p()
+            fid = guid("C4AA340D-F20F-4863-AFEF-F87EF2E6BA25")    # FOLDERID_PublicDesktop
+            if shell32.SHGetKnownFolderPath(ctypes.byref(fid), 0, None, ctypes.byref(p)) == 0:
+                path = p.value
+                ole32.CoTaskMemFree(p)
+                return path
+        except Exception:
+            pass
+        return os.path.join(os.environ.get("PUBLIC", r"C:\Users\Public"), "Desktop")
+    return None
 
 
 def is_hidden(entry):
@@ -528,29 +578,46 @@ class Fence:
     def enable_drop(self):
         if not IS_WIN or not self.hwnd:
             return
-        try:
-            shell32.DragAcceptFiles(self.hwnd, True)
+        # 滑鼠底下真正的視窗是 tk 的子視窗（Canvas 與它的外框），
+        # Windows 只看那個視窗有沒有 WS_EX_ACCEPTFILES，所以每一層都要登記。
+        self.win.update_idletasks()
+        targets = []
+        for h in (self.hwnd, self.win.winfo_id(), self.canvas.winfo_id()):
+            h = h and int(h)
+            if h and h not in targets:
+                targets.append(h)
+        self._oldprocs = {}
+        self._procs = []                                            # 要留參考，不然會被回收
 
-            def proc(hwnd, msg, wp, lp):
-                if msg == 0x0233:                                  # WM_DROPFILES
-                    hdrop = H(wp)
-                    n = shell32.DragQueryFileW(hdrop, 0xFFFFFFFF, None, 0)
-                    paths = []
-                    for i in range(n):
-                        ln = shell32.DragQueryFileW(hdrop, i, None, 0) + 1
-                        buf = ctypes.create_unicode_buffer(ln)
-                        shell32.DragQueryFileW(hdrop, i, buf, ln)
-                        paths.append(buf.value)
-                    shell32.DragFinish(hdrop)
-                    self.app.later(lambda: self.app.move_paths(paths, self))   # 不能在這裡直接呼叫 tk
-                    return 0
-                return user32.CallWindowProcW(self._oldproc, hwnd, msg, wp, lp)
+        def handle_drop(wp):
+            hdrop = H(wp)
+            n = shell32.DragQueryFileW(hdrop, 0xFFFFFFFF, None, 0)
+            paths = []
+            for i in range(n):
+                ln = shell32.DragQueryFileW(hdrop, i, None, 0) + 1
+                buf = ctypes.create_unicode_buffer(ln)
+                shell32.DragQueryFileW(hdrop, i, buf, ln)
+                paths.append(buf.value)
+            shell32.DragFinish(hdrop)
+            if paths:
+                self.app.later(lambda: self.app.move_paths(paths, self))  # 不能在這裡直接呼叫 tk
 
-            self._proc = WNDPROC(proc)                              # 要留參考，不然會被回收
-            self._oldproc = user32.SetWindowLongPtrW(self.hwnd, -4,  # GWLP_WNDPROC
-                                                     ctypes.cast(self._proc, H))
-        except Exception as e:
-            print("拖放初始化失敗：", e)
+        for h in targets:
+            try:
+                shell32.DragAcceptFiles(H(h), True)
+
+                def proc(hwnd, msg, wp, lp, h=h):
+                    if msg == 0x0233:                              # WM_DROPFILES
+                        handle_drop(wp)
+                        return 0
+                    return user32.CallWindowProcW(self._oldprocs[h], hwnd, msg, wp, lp)
+
+                p = WNDPROC(proc)
+                self._procs.append(p)
+                self._oldprocs[h] = user32.SetWindowLongPtrW(H(h), -4,   # GWLP_WNDPROC
+                                                             ctypes.cast(p, H))
+            except Exception as e:
+                print("拖放初始化失敗：", e)
 
     # ── 內容 ──
     def scan(self):
@@ -815,7 +882,7 @@ class Fence:
             m.add_command(label="新增柵欄…", command=app.new_fence)
             m.add_command(label="新增資料夾入口（Portal）…", command=app.new_portal)
             m.add_separator()
-            m.add_command(label="一鍵整理桌面…", command=app.organize)
+            m.add_command(label="一鍵整理桌面", command=app.organize)
             m.add_command(label="復原上次整理", command=app.undo_last,
                           state="normal" if app.history else "disabled")
             m.add_command(label="隱藏／顯示桌面圖示", command=toggle_desktop_icons)
@@ -962,7 +1029,7 @@ class Tray:
         m.add_command(label="新增柵欄…", command=app.new_fence)
         m.add_command(label="新增資料夾入口（Portal）…", command=app.new_portal)
         m.add_separator()
-        m.add_command(label="一鍵整理桌面…", command=app.organize)
+        m.add_command(label="一鍵整理桌面", command=app.organize)
         m.add_command(label="復原上次整理", command=app.undo_last,
                       state="normal" if app.history else "disabled")
         m.add_command(label="隱藏／顯示桌面圖示", command=toggle_desktop_icons)
@@ -997,6 +1064,7 @@ class App:
         self.cfg.update(load_json(CONFIG_PATH, {}))
         self.history = load_json(HISTORY_PATH, [])
         self.desktop = desktop_folder()
+        self.public_desktop = public_desktop_folder()
 
         root = self.root = tk.Tk()
         root.withdraw()
@@ -1131,12 +1199,16 @@ class App:
     def move_paths(self, paths, target):
         """target 為 None 時放回桌面。"""
         dest = self.desktop if target is None else target.folder
-        errors = []
+        errors, need_admin, reserved = [], [], set()
         for p in paths:
             try:
                 move_into(p, dest, self.protected())
+            except PermissionError:                       # 例如公用桌面的捷徑
+                need_admin.append((p, self.reserve_dest(dest, os.path.basename(p), reserved)))
             except (OSError, shutil.Error) as e:
                 errors.append("%s：%s" % (os.path.basename(p), e))
+        if need_admin:
+            errors += self.move_many(need_admin)[1]
         for f in self.fences:
             f.refresh()
         if errors:
@@ -1296,66 +1368,83 @@ class App:
         fence.win.destroy()
         self.save_soon()
 
+    # ── 搬移（含公用桌面需要管理員權限的情況） ──
+    @staticmethod
+    def reserve_dest(folder, name, reserved):
+        """跟 unique_dest 一樣，但也避開這一批裡已經預定的名稱。"""
+        cand = unique_dest(folder, name)
+        base, ext = os.path.splitext(name)
+        if os.path.isdir(os.path.join(folder, name)) or not base:
+            base, ext = name, ""
+        i = 2
+        while os.path.normcase(cand) in reserved or os.path.lexists(cand):
+            cand = os.path.join(folder, "%s (%d)%s" % (base, i, ext))
+            i += 1
+        reserved.add(os.path.normcase(cand))
+        return cand
+
+    def move_many(self, pairs):
+        """pairs = [(src, dst)]。一般權限搬不動的（公用桌面），整批用一次 UAC 搬。
+        回傳 (成功的 [[src, dst]], 錯誤訊息)。"""
+        done, errors, need_admin = [], [], []
+        for src, dst in pairs:
+            try:
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                move_file(src, dst)
+                done.append([src, dst])
+            except PermissionError:
+                need_admin.append((src, dst))
+            except (OSError, shutil.Error) as e:
+                errors.append("%s：%s" % (os.path.basename(src), e))
+        if need_admin:
+            ran = elevated_move(need_admin)
+            for src, dst in need_admin:
+                if not os.path.lexists(src) and os.path.lexists(dst):
+                    done.append([src, dst])
+                else:
+                    errors.append("%s：%s" % (os.path.basename(src),
+                                             "需要系統管理員權限（已取消）" if not ran
+                                             else "沒有權限或檔案正在使用中"))
+        return done, errors
+
+    def desktops(self):
+        out = [self.desktop]
+        if self.public_desktop and os.path.isdir(self.public_desktop) and \
+                os.path.normcase(self.public_desktop) != os.path.normcase(self.desktop):
+            out.append(self.public_desktop)
+        return out
+
     # ── 一鍵整理 ──
     def organize(self):
+        """一鍵把桌面（自己的＋公用的）所有圖示依規則分進柵欄，不符合規則的放「其他」。"""
         plan = []
-        try:
-            entries = list(os.scandir(self.desktop))
-        except OSError as e:
-            self.mb.showwarning(APP, "讀不到桌面：%s" % e)
-            return
         prot = self.protected()
-        for e in entries:
+        fallback = self.cfg.get("fallback_fence") or ""
+        for folder in self.desktops():
             try:
-                if is_hidden(e) or any(is_inside(p, e.path) for p in prot):
-                    continue
-                fence = classify(e.name, e.is_dir(), self.cfg["rules"])
+                entries = list(os.scandir(folder))
             except OSError:
                 continue
-            if fence:
-                plan.append((e.path, fence))
+            for e in entries:
+                try:
+                    if is_hidden(e) or any(is_inside(p, e.path) for p in prot):
+                        continue
+                    fence = classify(e.name, e.is_dir(), self.cfg["rules"]) or fallback
+                except OSError:
+                    continue
+                if fence:
+                    plan.append((e.path, fence))
         if not plan:
-            self.mb.showinfo(APP, "桌面上沒有符合分類規則的項目。\n"
-                                  "（規則可以在右鍵 →「編輯設定檔」裡改）")
+            self.mb.showinfo(APP, "桌面上已經沒有要整理的圖示了 👍")
             return
-        self.confirm_plan(plan)
-
-    def confirm_plan(self, plan):
-        tk, S = self.tk, self.S
-        dlg = tk.Toplevel(self.root)
-        dlg.title("一鍵整理桌面")
-        dlg.attributes("-topmost", True)
-        tk.Label(dlg, text="將會移動 %d 個項目（之後可以「復原上次整理」）：" % len(plan),
-                 font=self.f_item, anchor="w").pack(fill="x", padx=12, pady=(12, 4))
-        frame = tk.Frame(dlg)
-        frame.pack(fill="both", expand=True, padx=12)
-        lb = tk.Listbox(frame, font=self.f_item, width=60, height=min(18, len(plan)))
-        sb = tk.Scrollbar(frame, command=lb.yview)
-        lb.configure(yscrollcommand=sb.set)
-        lb.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
-        for path, fence in sorted(plan, key=lambda p: (p[1], p[0].lower())):
-            lb.insert("end", "%s　→　%s" % (os.path.basename(path), fence))
-        btns = tk.Frame(dlg)
-        btns.pack(fill="x", padx=12, pady=12)
-
-        def go():
-            dlg.destroy()
-            self.run_plan(plan)
-        tk.Button(btns, text="開始整理", font=self.f_item, command=go, width=12).pack(side="right")
-        tk.Button(btns, text="取消", font=self.f_item, command=dlg.destroy, width=8).pack(
-            side="right", padx=8)
-        dlg.focus_force()
+        self.run_plan(plan)
 
     def run_plan(self, plan):
-        batch, errors = [], []
+        pairs, reserved = [], set()
         for path, fence_name in plan:
             f = self.find_fence(fence_name) or self.add_fence(fence_name)
-            try:
-                dst = move_into(path, f.folder, self.protected())
-                batch.append([path, dst])
-            except (OSError, shutil.Error) as e:
-                errors.append("%s：%s" % (os.path.basename(path), e))
+            pairs.append((path, self.reserve_dest(f.folder, os.path.basename(path), reserved)))
+        batch, errors = self.move_many(pairs)
         if batch:
             self.history.append({"time": time.strftime("%Y-%m-%d %H:%M"), "moves": batch})
             self.history = self.history[-20:]
@@ -1363,7 +1452,8 @@ class App:
         for f in self.fences:
             f.refresh()
         if errors:
-            self.mb.showwarning(APP, "有些項目沒有移動（可能正在使用中）：\n\n" + "\n".join(errors[:15]))
+            self.mb.showwarning(APP, "整理好 %d 個，有些項目沒有移動：\n\n" % len(batch)
+                                + "\n".join(errors[:15]))
 
     def undo_last(self):
         if not self.history:
@@ -1372,16 +1462,15 @@ class App:
         if not self.mb.askyesno(APP, "復原 %s 的整理（%d 個項目搬回原位）？"
                                 % (batch["time"], len(batch["moves"]))):
             return
-        errors = []
+        pairs, reserved = [], set()
         for src, dst in reversed(batch["moves"]):
             if not os.path.lexists(dst):
                 continue                                  # 已經被搬走或刪掉，跳過
-            try:
-                target = src if not os.path.lexists(src) else unique_dest(
-                    os.path.dirname(src), os.path.basename(src))
-                shutil.move(dst, target)
-            except (OSError, shutil.Error) as e:
-                errors.append("%s：%s" % (os.path.basename(dst), e))
+            target = src if not os.path.lexists(src) and os.path.normcase(src) not in reserved \
+                else self.reserve_dest(os.path.dirname(src), os.path.basename(src), reserved)
+            reserved.add(os.path.normcase(target))
+            pairs.append((dst, target))
+        _, errors = self.move_many(pairs)
         self.history.pop()
         save_json(HISTORY_PATH, self.history)
         for f in self.fences:
@@ -1509,8 +1598,12 @@ class App:
         tk.Scale(row, from_=30, to=100, orient="horizontal", variable=op, command=on_op,
                  length=int(220 * S), font=self.f_small, showvalue=True).pack(side="left",
                                                                              padx=int(8 * S))
-        tk.Button(body, text="隱藏／顯示桌面圖示", font=self.f_item,
-                  command=toggle_desktop_icons).pack(anchor="w", pady=(int(6 * S), 0))
+        row2 = tk.Frame(body)
+        row2.pack(fill="x", pady=(int(6 * S), 0))
+        tk.Button(row2, text="一鍵整理桌面", font=self.f_item,
+                  command=self.organize).pack(side="left")
+        tk.Button(row2, text="隱藏／顯示桌面圖示", font=self.f_item,
+                  command=toggle_desktop_icons).pack(side="left", padx=int(8 * S))
 
         section("檔案")
         tk.Label(body, text="柵欄存放位置：", font=self.f_small, anchor="w").pack(fill="x")
