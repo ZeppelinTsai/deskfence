@@ -1,0 +1,1297 @@
+# -*- coding: utf-8 -*-
+"""
+DeskFence 桌面柵欄（Windows）
+
+桌面上浮著幾個半透明的「柵欄」框，每個柵欄對應一個真實資料夾：
+  - 一般柵欄：檔案實際存放在  %USERPROFILE%\\DeskFences\\<柵欄名稱>\\
+  - 資料夾入口（Portal）：直接顯示任何現有資料夾（例如「下載」），不搬動檔案
+
+功能：
+  - 從桌面／檔案總管把檔案拖進柵欄 → 移進該柵欄
+  - 柵欄之間拖曳項目；拖到柵欄外面 → 放回桌面
+  - 一鍵整理桌面：依副檔名規則分類，先列出清單讓你確認，可以「復原上次整理」
+  - 雙擊標題列收合／展開、拖標題列移動（會吸附螢幕邊緣與其他柵欄）、右下角拉大小
+  - 隱藏／顯示原本的桌面圖示、開機自動啟動
+  - 刪除一律送資源回收筒；名稱衝突自動加 (2)，永不覆蓋
+
+只用 Python 標準函式庫（tkinter + ctypes），不用另外安裝套件。
+設定與紀錄：%APPDATA%\\DeskFence\\config.json、history.json
+"""
+import ctypes
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import uuid
+
+IS_WIN = sys.platform == "win32"
+APP = "DeskFence"
+
+# ───────────────────────── 路徑與設定 ─────────────────────────
+
+DATA_DIR = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), APP)
+CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
+HISTORY_PATH = os.path.join(DATA_DIR, "history.json")
+
+PALETTE = [("墨黑", "#1f2128"), ("深藍", "#1c2a44"), ("森綠", "#1e382c"),
+           ("酒紅", "#3d1e29"), ("葡萄紫", "#2d2344"), ("咖啡", "#382c21"), ("石板灰", "#2f3540")]
+
+DEFAULT_RULES = [
+    {"fence": "捷徑", "ext": [".lnk", ".url"]},
+    {"fence": "資料夾", "folders": True},
+    {"fence": "文件", "ext": [".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt",
+                            ".md", ".csv", ".odt", ".ods", ".rtf", ".epub"]},
+    {"fence": "圖片", "ext": [".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".svg", ".tif",
+                            ".tiff", ".heic", ".psd", ".kra", ".clip", ".ai"]},
+    {"fence": "影音", "ext": [".mp4", ".mov", ".mkv", ".avi", ".webm", ".mp3", ".wav", ".flac",
+                            ".m4a", ".ogg"]},
+    {"fence": "3D 與專案", "ext": [".blend", ".fbx", ".obj", ".glb", ".gltf", ".stl", ".max",
+                               ".ma", ".mb", ".unitypackage", ".spp"]},
+    {"fence": "壓縮檔", "ext": [".zip", ".rar", ".7z", ".tar", ".gz"]},
+    {"fence": "安裝程式", "ext": [".exe", ".msi"]},
+]
+
+DEFAULTS = {
+    "storage_root": os.path.join(os.path.expanduser("~"), "DeskFences"),
+    "opacity": 0.93,
+    "icon_size": 48,
+    "scale": 0,            # 0 = 依 DPI 自動
+    "snap": 12,            # 吸附距離（像素，乘上縮放）
+    "rules": DEFAULT_RULES,
+    "fences": [],
+}
+
+SKIP_NAMES = {"desktop.ini", "thumbs.db", ".ds_store"}
+LINK_EXTS = {".lnk", ".url"}
+INVALID_CHARS = '<>:"/\\|?*'
+
+
+def load_json(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def save_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+def sanitize_name(name):
+    name = "".join("_" if c in INVALID_CHARS or ord(c) < 32 else c for c in name).strip(" .")
+    return name or "柵欄"
+
+
+def display_name(name):
+    base, ext = os.path.splitext(name)
+    return base if ext.lower() in LINK_EXTS and base else name
+
+
+def unique_dest(folder, name):
+    cand = os.path.join(folder, name)
+    if not os.path.lexists(cand):
+        return cand
+    base, ext = os.path.splitext(name)
+    if os.path.isdir(cand) or not base:
+        base, ext = name, ""
+    i = 2
+    while True:
+        cand = os.path.join(folder, "%s (%d)%s" % (base, i, ext))
+        if not os.path.lexists(cand):
+            return cand
+        i += 1
+
+
+def is_inside(path, folder):
+    """path 是否等於 folder 或在它底下。"""
+    p = os.path.normcase(os.path.abspath(path))
+    f = os.path.normcase(os.path.abspath(folder))
+    return p == f or p.startswith(f.rstrip("\\/") + os.sep)
+
+
+def move_into(src, folder, protected=()):
+    """把 src 移進 folder，名稱衝突自動改名。回傳新路徑。"""
+    src = os.path.abspath(src)
+    if os.path.normcase(os.path.dirname(src)) == os.path.normcase(os.path.abspath(folder)):
+        return src                                           # 已經在裡面
+    if os.path.isdir(src) and is_inside(folder, src):
+        raise OSError("不能把資料夾移進它自己裡面")
+    for p in protected:
+        if is_inside(p, src):
+            raise OSError("這是柵欄本身的存放資料夾，不能移動")
+    os.makedirs(folder, exist_ok=True)
+    dst = unique_dest(folder, os.path.basename(src))
+    shutil.move(src, dst)
+    return dst
+
+
+def is_hidden(entry):
+    if entry.name.lower() in SKIP_NAMES or entry.name.startswith("~$"):
+        return True
+    attrs = getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0)
+    return bool(attrs & 0x2 or attrs & 0x4)                  # HIDDEN / SYSTEM
+
+
+def classify(entry_name, is_dir, rules):
+    ext = os.path.splitext(entry_name)[1].lower()
+    for r in rules:
+        if is_dir and r.get("folders"):
+            return r["fence"]
+        if not is_dir and ext in [e.lower() for e in r.get("ext", [])]:
+            return r["fence"]
+    return None
+
+
+def lerp_color(a, b, t):
+    ca = [int(a[i:i + 2], 16) for i in (1, 3, 5)]
+    cb = [int(b[i:i + 2], 16) for i in (1, 3, 5)]
+    return "#%02x%02x%02x" % tuple(round(x + (y - x) * t) for x, y in zip(ca, cb))
+
+
+def wrap_lines(measure, text, width, max_lines=2):
+    """逐字換行（中文沒有空白也能斷），超過行數最後一行用 … 截斷。"""
+    lines, cur = [], ""
+    for i, ch in enumerate(text):
+        if measure(cur + ch) <= width or not cur:
+            cur += ch
+            continue
+        lines.append(cur)
+        cur = ch
+        if len(lines) == max_lines:
+            last = lines[-1]
+            while last and measure(last + "…") > width:
+                last = last[:-1]
+            lines[-1] = last + "…"
+            return lines
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+# ───────────────────────── Win32 ─────────────────────────
+
+if IS_WIN:
+    from ctypes import wintypes
+    user32 = ctypes.windll.user32
+    gdi32 = ctypes.windll.gdi32
+    shell32 = ctypes.windll.shell32
+    comctl32 = ctypes.windll.comctl32
+    ole32 = ctypes.windll.ole32
+    kernel32 = ctypes.windll.kernel32
+    H = ctypes.c_void_p
+    LRESULT = ctypes.c_ssize_t
+
+    def _sig(fn, res, *args):
+        fn.restype = res
+        fn.argtypes = list(args)
+
+    _sig(user32.GetParent, H, H)
+    _sig(user32.FindWindowW, H, wintypes.LPCWSTR, wintypes.LPCWSTR)
+    _sig(user32.FindWindowExW, H, H, H, wintypes.LPCWSTR, wintypes.LPCWSTR)
+    _sig(user32.GetWindow, H, H, wintypes.UINT)
+    _sig(user32.SetWindowPos, wintypes.BOOL, H, H, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+         ctypes.c_int, wintypes.UINT)
+    _sig(user32.GetForegroundWindow, H)
+    _sig(user32.GetClassNameW, ctypes.c_int, H, wintypes.LPWSTR, ctypes.c_int)
+    _sig(user32.IsWindowVisible, wintypes.BOOL, H)
+    _sig(user32.IsIconic, wintypes.BOOL, H)
+    _sig(user32.ShowWindow, wintypes.BOOL, H, ctypes.c_int)
+    _sig(user32.SendMessageW, LRESULT, H, wintypes.UINT, ctypes.c_size_t, ctypes.c_ssize_t)
+    _sig(user32.GetWindowLongW, ctypes.c_long, H, ctypes.c_int)
+    _sig(user32.SetWindowLongW, ctypes.c_long, H, ctypes.c_int, ctypes.c_long)
+    _sig(user32.SetWindowLongPtrW, H, H, ctypes.c_int, H)
+    _sig(user32.CallWindowProcW, LRESULT, H, H, wintypes.UINT, ctypes.c_size_t, ctypes.c_ssize_t)
+    _sig(user32.GetDC, H, H)
+    _sig(user32.ReleaseDC, ctypes.c_int, H, H)
+    _sig(user32.FillRect, ctypes.c_int, H, ctypes.c_void_p, H)
+    _sig(user32.DrawIconEx, wintypes.BOOL, H, ctypes.c_int, ctypes.c_int, H, ctypes.c_int,
+         ctypes.c_int, wintypes.UINT, H, wintypes.UINT)
+    _sig(user32.DestroyIcon, wintypes.BOOL, H)
+    _sig(user32.SystemParametersInfoW, wintypes.BOOL, wintypes.UINT, wintypes.UINT,
+         ctypes.c_void_p, wintypes.UINT)
+    _sig(gdi32.CreateCompatibleDC, H, H)
+    _sig(gdi32.CreateDIBSection, H, H, ctypes.c_void_p, wintypes.UINT,
+         ctypes.POINTER(ctypes.c_void_p), H, wintypes.DWORD)
+    _sig(gdi32.SelectObject, H, H, H)
+    _sig(gdi32.DeleteObject, wintypes.BOOL, H)
+    _sig(gdi32.DeleteDC, wintypes.BOOL, H)
+    _sig(gdi32.CreateSolidBrush, H, wintypes.DWORD)
+    _sig(shell32.DragAcceptFiles, None, H, wintypes.BOOL)
+    _sig(shell32.DragQueryFileW, wintypes.UINT, H, wintypes.UINT, wintypes.LPWSTR, wintypes.UINT)
+    _sig(shell32.DragFinish, None, H)
+    _sig(comctl32.ImageList_GetIcon, H, H, ctypes.c_int, wintypes.UINT)
+    _sig(kernel32.CreateMutexW, H, ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR)
+
+    class GUID(ctypes.Structure):
+        _fields_ = [("d1", wintypes.DWORD), ("d2", wintypes.WORD), ("d3", wintypes.WORD),
+                    ("d4", ctypes.c_ubyte * 8)]
+
+    def guid(s):
+        return GUID.from_buffer_copy(uuid.UUID(s).bytes_le)
+
+    class SHFILEINFOW(ctypes.Structure):
+        _fields_ = [("hIcon", H), ("iIcon", ctypes.c_int), ("dwAttributes", wintypes.DWORD),
+                    ("szDisplayName", wintypes.WCHAR * 260), ("szTypeName", wintypes.WCHAR * 80)]
+
+    class BITMAPINFOHEADER(ctypes.Structure):
+        _fields_ = [("biSize", wintypes.DWORD), ("biWidth", ctypes.c_long),
+                    ("biHeight", ctypes.c_long), ("biPlanes", wintypes.WORD),
+                    ("biBitCount", wintypes.WORD), ("biCompression", wintypes.DWORD),
+                    ("biSizeImage", wintypes.DWORD), ("biXPelsPerMeter", ctypes.c_long),
+                    ("biYPelsPerMeter", ctypes.c_long), ("biClrUsed", wintypes.DWORD),
+                    ("biClrImportant", wintypes.DWORD)]
+
+    class BITMAPINFO(ctypes.Structure):
+        _fields_ = [("bmiHeader", BITMAPINFOHEADER), ("bmiColors", wintypes.DWORD * 1)]
+
+    class SHFILEOPSTRUCTW(ctypes.Structure):
+        _fields_ = [("hwnd", H), ("wFunc", wintypes.UINT), ("pFrom", ctypes.c_void_p),
+                    ("pTo", ctypes.c_void_p), ("fFlags", wintypes.WORD),
+                    ("fAnyOperationsAborted", wintypes.BOOL), ("hNameMappings", ctypes.c_void_p),
+                    ("lpszProgressTitle", wintypes.LPCWSTR)]
+
+    class RECT(ctypes.Structure):
+        _fields_ = [("l", ctypes.c_long), ("t", ctypes.c_long),
+                    ("r", ctypes.c_long), ("b", ctypes.c_long)]
+
+    WNDPROC = ctypes.WINFUNCTYPE(LRESULT, H, wintypes.UINT, ctypes.c_size_t, ctypes.c_ssize_t)
+
+
+def desktop_folder():
+    if IS_WIN:
+        try:
+            p = ctypes.c_wchar_p()
+            fid = guid("B4BFCC3A-DB2C-424C-B029-7FE99A87C641")    # FOLDERID_Desktop
+            if shell32.SHGetKnownFolderPath(ctypes.byref(fid), 0, None, ctypes.byref(p)) == 0:
+                path = p.value
+                ole32.CoTaskMemFree(p)
+                return path
+        except Exception:
+            pass
+    return os.path.join(os.path.expanduser("~"), "Desktop")
+
+
+def recycle(paths):
+    """送資源回收筒（可從回收筒還原）。"""
+    if not IS_WIN:
+        raise OSError("只支援 Windows")
+    buf = ctypes.create_unicode_buffer("\0".join(paths) + "\0\0")
+    op = SHFILEOPSTRUCTW()
+    op.wFunc = 3                                   # FO_DELETE
+    op.pFrom = ctypes.addressof(buf)
+    op.fFlags = 0x40 | 0x10 | 0x4 | 0x400          # ALLOWUNDO | NOCONFIRMATION | SILENT | NOERRORUI
+    rc = shell32.SHFileOperationW(ctypes.byref(op))
+    if rc:
+        raise OSError("刪除失敗（代碼 %d）" % rc)
+
+
+def toplevel_hwnd(win):
+    win.update_idletasks()
+    if not IS_WIN:
+        return None
+    return user32.GetParent(win.winfo_id()) or win.winfo_id()
+
+
+def make_toolwindow(hwnd):
+    if not IS_WIN or not hwnd:
+        return
+    GWL_EXSTYLE = -20
+    style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+    style = (style | 0x80) & ~0x40000              # TOOLWINDOW，去掉 APPWINDOW
+    user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
+
+
+def desktop_host():
+    """回傳裝著桌面圖示（SHELLDLL_DefView）的頂層視窗與 DefView 本身。"""
+    progman = user32.FindWindowW("Progman", None)
+    dv = user32.FindWindowExW(progman, None, "SHELLDLL_DefView", None)
+    if dv:
+        return progman, dv
+    w = user32.FindWindowExW(None, None, "WorkerW", None)
+    while w:
+        dv = user32.FindWindowExW(w, None, "SHELLDLL_DefView", None)
+        if dv:
+            return w, dv
+        w = user32.FindWindowExW(None, w, "WorkerW", None)
+    return progman, None
+
+
+def place_above_desktop(hwnd, ours=()):
+    """把視窗放在「桌面正上方」：在所有一般視窗後面，但不會被桌面蓋住。
+    ours = 其他柵欄的 hwnd；已經疊在桌面上的柵欄群就不再互相調換，避免閃爍。"""
+    if not IS_WIN or not hwnd:
+        return
+    host, _ = desktop_host()
+    if not host:
+        return
+    ours = set(ours) | {hwnd}
+    prev = user32.GetWindow(host, 3)               # GW_HWNDPREV：桌面上面那一個
+    while prev and prev in ours:
+        if prev == hwnd:
+            return                                 # 已經在桌面上方的柵欄群裡
+        prev = user32.GetWindow(prev, 3)
+    flags = 0x0001 | 0x0002 | 0x0010               # NOSIZE | NOMOVE | NOACTIVATE
+    if prev:
+        user32.SetWindowPos(hwnd, prev, 0, 0, 0, 0, flags)
+    else:                                          # 桌面在最上層（例如 Win+D 之後）
+        user32.SetWindowPos(hwnd, H(0), 0, 0, 0, 0, flags)
+
+
+def foreground_is_desktop():
+    if not IS_WIN:
+        return False
+    fg = user32.GetForegroundWindow()
+    if not fg:
+        return False
+    buf = ctypes.create_unicode_buffer(64)
+    user32.GetClassNameW(fg, buf, 64)
+    return buf.value in ("Progman", "WorkerW")
+
+
+def toggle_desktop_icons():
+    if not IS_WIN:
+        return
+    _, dv = desktop_host()
+    if dv:
+        user32.SendMessageW(dv, 0x0111, 0x7402, 0)  # WM_COMMAND「顯示桌面圖示」
+
+
+def work_area():
+    if IS_WIN:
+        r = RECT()
+        if user32.SystemParametersInfoW(0x30, 0, ctypes.byref(r), 0):
+            return r.l, r.t, r.r, r.b
+    return 0, 0, 1920, 1040
+
+
+# ───────────────────────── 圖示 ─────────────────────────
+
+class IconCache:
+    """用 Windows 殼層取得真正的檔案圖示，畫在柵欄底色上轉成 tk 圖片。"""
+    PER_FILE = {".exe", ".lnk", ".url", ".ico", ".cpl", ".msc", ".appref-ms"}
+
+    def __init__(self, tk, size):
+        self.tk = tk
+        self.size = size
+        self.cache = {}
+        self.imagelist = None
+        if IS_WIN:
+            try:
+                ole32.CoInitialize(None)
+                ppv = ctypes.c_void_p()
+                iid = guid("46EB5926-582E-4017-9FDF-E8998DAA0950")   # IID_IImageList
+                shil = 4 if size >= 96 else 2                         # 48px（放大畫）或 256px
+                if shell32.SHGetImageList(shil, ctypes.byref(iid), ctypes.byref(ppv)) == 0:
+                    self.imagelist = ppv
+                    self.shil = shil
+            except Exception:
+                self.imagelist = None
+
+    def key(self, path, is_dir, bg):
+        ext = os.path.splitext(path)[1].lower()
+        if is_dir:
+            return ("<dir>", bg)
+        return (path, bg) if ext in self.PER_FILE else (ext or "<none>", bg)
+
+    def get(self, path, is_dir, bg):
+        k = self.key(path, is_dir, bg)
+        img = self.cache.get(k)
+        if img is None:
+            img = self._load(path, bg)
+            self.cache[k] = img
+        return img
+
+    def _load(self, path, bg):
+        if not IS_WIN:
+            return None
+        try:
+            sfi = SHFILEINFOW()
+            hicon = None
+            if self.imagelist:
+                shell32.SHGetFileInfoW(path, 0, ctypes.byref(sfi), ctypes.sizeof(sfi), 0x4000)
+                hicon = comctl32.ImageList_GetIcon(self.imagelist, sfi.iIcon, 0)
+            if not hicon:
+                shell32.SHGetFileInfoW(path, 0, ctypes.byref(sfi), ctypes.sizeof(sfi), 0x100)
+                hicon = sfi.hIcon
+            if not hicon:
+                return None
+            try:
+                return self._render(hicon, bg)
+            finally:
+                user32.DestroyIcon(hicon)
+        except Exception:
+            return None
+
+    def _render(self, hicon, bg):
+        n = self.size
+        screen = user32.GetDC(None)
+        dc = gdi32.CreateCompatibleDC(screen)
+        bmi = BITMAPINFO()
+        bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        bmi.bmiHeader.biWidth = n
+        bmi.bmiHeader.biHeight = -n                # 由上往下
+        bmi.bmiHeader.biPlanes = 1
+        bmi.bmiHeader.biBitCount = 32
+        bits = ctypes.c_void_p()
+        bmp = gdi32.CreateDIBSection(dc, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
+        old = gdi32.SelectObject(dc, bmp)
+        r, g, b = (int(bg[i:i + 2], 16) for i in (1, 3, 5))
+        brush = gdi32.CreateSolidBrush(r | (g << 8) | (b << 16))
+        rect = RECT(0, 0, n, n)
+        user32.FillRect(dc, ctypes.byref(rect), brush)
+        user32.DrawIconEx(dc, 0, 0, hicon, n, n, 0, None, 3)       # DI_NORMAL
+        raw = ctypes.string_at(bits, n * n * 4)
+        gdi32.SelectObject(dc, old)
+        gdi32.DeleteObject(brush)
+        gdi32.DeleteObject(bmp)
+        gdi32.DeleteDC(dc)
+        user32.ReleaseDC(None, screen)
+        rgb = bytearray(n * n * 3)
+        rgb[0::3] = raw[2::4]
+        rgb[1::3] = raw[1::4]
+        rgb[2::3] = raw[0::4]
+        return self.tk.PhotoImage(data=b"P6 %d %d 255\n" % (n, n) + bytes(rgb), format="PPM")
+
+
+# ───────────────────────── 柵欄視窗 ─────────────────────────
+
+class Fence:
+    def __init__(self, app, data):
+        self.app = app
+        self.d = data
+        tk = app.tk
+        S = app.S
+        self.win = tk.Toplevel(app.root)
+        self.win.overrideredirect(True)
+        self.win.attributes("-alpha", app.cfg["opacity"])
+        self.canvas = tk.Canvas(self.win, highlightthickness=0, bd=0)
+        self.canvas.pack(fill="both", expand=True)
+        self.TH = int(32 * S)
+        self.items = []
+        self.sig = None
+        self.scroll = 0
+        self.hover = None
+        self.selected = None
+        self.hits = []
+        self.press = None
+        self.ghost = None
+        self.wrap_cache = {}
+        self.apply_geometry()
+        self.hwnd = toplevel_hwnd(self.win)
+        make_toolwindow(self.hwnd)
+        self.enable_drop()
+        c = self.canvas
+        c.bind("<ButtonPress-1>", self.on_press)
+        c.bind("<B1-Motion>", self.on_drag)
+        c.bind("<ButtonRelease-1>", self.on_release)
+        c.bind("<Double-Button-1>", self.on_double)
+        c.bind("<Button-3>", self.on_menu)
+        c.bind("<Motion>", self.on_motion)
+        c.bind("<Leave>", lambda e: self.set_hover(None))
+        c.bind("<Configure>", lambda e: self.redraw())
+        self.refresh(force=True)
+        place_above_desktop(self.hwnd, app.fence_hwnds())
+
+    # ── 基本屬性 ──
+    @property
+    def name(self):
+        return self.d["name"]
+
+    @property
+    def is_portal(self):
+        return self.d.get("type") == "portal"
+
+    @property
+    def folder(self):
+        if self.is_portal:
+            return self.d["path"]
+        return os.path.join(self.app.cfg["storage_root"], sanitize_name(self.d["name"]))
+
+    @property
+    def bg(self):
+        return self.d.get("color", PALETTE[0][1])
+
+    def apply_geometry(self):
+        d = self.d
+        h = self.TH if d.get("rolled") else d["h"]
+        self.win.geometry("%dx%d+%d+%d" % (d["w"], h, d["x"], d["y"]))
+
+    # ── 拖放進來（WM_DROPFILES） ──
+    def enable_drop(self):
+        if not IS_WIN or not self.hwnd:
+            return
+        try:
+            shell32.DragAcceptFiles(self.hwnd, True)
+
+            def proc(hwnd, msg, wp, lp):
+                if msg == 0x0233:                                  # WM_DROPFILES
+                    hdrop = H(wp)
+                    n = shell32.DragQueryFileW(hdrop, 0xFFFFFFFF, None, 0)
+                    paths = []
+                    for i in range(n):
+                        ln = shell32.DragQueryFileW(hdrop, i, None, 0) + 1
+                        buf = ctypes.create_unicode_buffer(ln)
+                        shell32.DragQueryFileW(hdrop, i, buf, ln)
+                        paths.append(buf.value)
+                    shell32.DragFinish(hdrop)
+                    self.app.root.after(0, lambda: self.app.move_paths(paths, self))
+                    return 0
+                return user32.CallWindowProcW(self._oldproc, hwnd, msg, wp, lp)
+
+            self._proc = WNDPROC(proc)                              # 要留參考，不然會被回收
+            self._oldproc = user32.SetWindowLongPtrW(self.hwnd, -4,  # GWLP_WNDPROC
+                                                     ctypes.cast(self._proc, H))
+        except Exception as e:
+            print("拖放初始化失敗：", e)
+
+    # ── 內容 ──
+    def scan(self):
+        out = []
+        try:
+            with os.scandir(self.folder) as it:
+                for e in it:
+                    try:
+                        if is_hidden(e):
+                            continue
+                        st = e.stat()
+                        out.append({"name": e.name, "path": e.path, "is_dir": e.is_dir(),
+                                    "mtime": st.st_mtime})
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+        mode = self.d.get("sort", "name")
+        if mode == "type":
+            out.sort(key=lambda i: (not i["is_dir"], os.path.splitext(i["name"])[1].lower(),
+                                    i["name"].lower()))
+        elif mode == "mtime":
+            out.sort(key=lambda i: -i["mtime"])
+        else:
+            out.sort(key=lambda i: (not i["is_dir"], i["name"].lower()))
+        return out
+
+    def refresh(self, force=False):
+        items = self.scan()
+        sig = tuple((i["name"], i["mtime"]) for i in items)
+        if force or sig != self.sig:
+            self.sig = sig
+            self.items = items
+            names = {i["path"] for i in items}
+            if self.selected not in names:
+                self.selected = None
+            self.redraw()
+
+    # ── 繪圖 ──
+    def layout(self):
+        S = self.app.S
+        ic = self.app.icon_px
+        cw = ic + int(44 * S)
+        ch = ic + int(50 * S)
+        w = self.canvas.winfo_width()
+        w = w if w > 1 else self.d["w"]
+        pad = int(8 * S)
+        cols = max(1, (w - 2 * pad) // cw)
+        x0 = (w - cols * cw) // 2
+        return cw, ch, cols, x0, pad
+
+    def content_height(self):
+        cw, ch, cols, x0, pad = self.layout()
+        rows = (len(self.items) + cols - 1) // cols
+        return rows * ch + 2 * pad
+
+    def wrap(self, text, width):
+        k = (text, width)
+        if k not in self.wrap_cache:
+            self.wrap_cache[k] = wrap_lines(self.app.f_item.measure, text, width)
+        return self.wrap_cache[k]
+
+    def redraw(self):
+        app, c, S = self.app, self.canvas, self.app.S
+        c.delete("all")
+        w, h = c.winfo_width(), c.winfo_height()
+        if w <= 1 or h <= 1:
+            w, h = self.d["w"], self.TH if self.d.get("rolled") else self.d["h"]
+        bg = self.bg
+        title_bg = lerp_color(bg, "#ffffff", 0.08)
+        c.configure(bg=bg)
+        c.create_rectangle(0, 0, w, self.TH, fill=title_bg, outline="")
+        title = ("⤴ " if self.is_portal else "") + self.name
+        c.create_text(w / 2, self.TH / 2, text=title, font=app.f_title, fill="#f3f4f8")
+        c.create_text(w - 10 * S, self.TH / 2, text=str(len(self.items)), anchor="e",
+                      font=app.f_small, fill="#9da2b3")
+        if self.d.get("rolled"):
+            c.create_text(10 * S, self.TH / 2, text="▸", anchor="w", font=app.f_small,
+                          fill="#9da2b3")
+            return
+        self.hits = []
+        view_h = h - self.TH
+        max_scroll = max(0, self.content_height() - view_h)
+        self.scroll = max(0, min(self.scroll, max_scroll))
+        if not self.items:
+            hint = ("資料夾是空的" if self.is_portal else
+                    "把檔案拖進來\n或按右鍵 →「一鍵整理桌面」")
+            c.create_text(w / 2, self.TH + view_h / 2, text=hint, font=app.f_item,
+                          fill="#8d91a2", justify="center")
+        cw, ch, cols, x0, pad = self.layout()
+        ic = app.icon_px
+        sel_col = lerp_color(bg, "#ffffff", 0.20)
+        hov_col = lerp_color(bg, "#ffffff", 0.10)
+        for idx, it in enumerate(self.items):
+            r, col = divmod(idx, cols)
+            x = x0 + col * cw
+            y = self.TH + pad + r * ch - self.scroll
+            if y + ch < self.TH or y > h:
+                continue
+            self.hits.append(((x, y, x + cw, y + ch), it))
+            if it["path"] == self.selected or it["path"] == self.hover:
+                c.create_rectangle(x + 3 * S, y + 2 * S, x + cw - 3 * S, y + ch - 2 * S,
+                                   fill=sel_col if it["path"] == self.selected else hov_col,
+                                   outline="")
+            img = app.icons.get(it["path"], it["is_dir"], sel_col if it["path"] == self.selected
+                                else (hov_col if it["path"] == self.hover else bg))
+            cx = x + cw / 2
+            if img is not None:
+                c.create_image(cx, y + 6 * S, image=img, anchor="n")
+            else:
+                ext = "📁" if it["is_dir"] else (os.path.splitext(it["name"])[1][1:5].upper() or "?")
+                c.create_rectangle(cx - ic / 2.6, y + 6 * S, cx + ic / 2.6, y + 6 * S + ic,
+                                   fill="#3b3f4d", outline="#596074")
+                c.create_text(cx, y + 6 * S + ic / 2, text=ext, font=app.f_small, fill="#e8e9ef")
+            lines = self.wrap(display_name(it["name"]), cw - int(8 * S))
+            ty = y + 10 * S + ic
+            for i, line in enumerate(lines):
+                yy = ty + i * app.line_h
+                c.create_text(cx + 1, yy + 1, text=line, font=app.f_item, fill="#000000", anchor="n")
+                c.create_text(cx, yy, text=line, font=app.f_item, fill="#f1f2f6", anchor="n")
+        # 標題列蓋回去（捲動時內容不要壓到標題）
+        c.create_rectangle(0, 0, w, self.TH, fill=title_bg, outline="")
+        c.create_text(w / 2, self.TH / 2, text=title, font=app.f_title, fill="#f3f4f8")
+        c.create_text(w - 10 * S, self.TH / 2, text=str(len(self.items)), anchor="e",
+                      font=app.f_small, fill="#9da2b3")
+        if max_scroll:
+            bar_h = max(20 * S, view_h * view_h / (view_h + max_scroll))
+            by = self.TH + (view_h - bar_h) * self.scroll / max_scroll
+            c.create_rectangle(w - 5 * S, by, w - 2 * S, by + bar_h, fill="#6b7082", outline="")
+        g = 14 * S
+        for i in range(3):
+            o = (i + 1) * g / 3
+            c.create_line(w - o, h - 2, w - 2, h - o, fill="#6b7082")
+
+    # ── 命中判斷 ──
+    def region(self, x, y):
+        S = self.app.S
+        w = self.canvas.winfo_width()
+        h = self.canvas.winfo_height()
+        if y < self.TH:
+            return "title", None
+        if x > w - 16 * S and y > h - 16 * S and not self.d.get("rolled"):
+            return "grip", None
+        for (x1, y1, x2, y2), it in self.hits:
+            if x1 <= x < x2 and max(y1, self.TH) <= y < y2:
+                return "item", it
+        return "empty", None
+
+    def set_hover(self, path):
+        if path != self.hover:
+            self.hover = path
+            self.redraw()
+
+    def on_motion(self, e):
+        reg, it = self.region(e.x, e.y)
+        self.set_hover(it["path"] if it else None)
+        cur = {"grip": "size_nw_se", "title": "fleur"}.get(reg, "")
+        self.canvas.configure(cursor=cur)
+
+    # ── 滑鼠 ──
+    def on_press(self, e):
+        reg, it = self.region(e.x, e.y)
+        self.press = {"reg": reg, "it": it, "x": e.x_root, "y": e.y_root,
+                      "wx": self.d["x"], "wy": self.d["y"], "w": self.d["w"], "h": self.d["h"],
+                      "dragging": False}
+        if reg == "item":
+            self.selected = it["path"]
+            self.redraw()
+        elif reg == "empty" and self.selected:
+            self.selected = None
+            self.redraw()
+
+    def on_drag(self, e):
+        p = self.press
+        if not p:
+            return
+        dx, dy = e.x_root - p["x"], e.y_root - p["y"]
+        S = self.app.S
+        if p["reg"] == "title":
+            x, y = self.app.snap(self, p["wx"] + dx, p["wy"] + dy)
+            self.d["x"], self.d["y"] = x, y
+            self.win.geometry("+%d+%d" % (x, y))
+        elif p["reg"] == "grip":
+            self.d["w"] = max(int(160 * S), p["w"] + dx)
+            self.d["h"] = max(int(110 * S), p["h"] + dy)
+            self.apply_geometry()
+        elif p["reg"] == "item":
+            if not p["dragging"] and abs(dx) + abs(dy) > 6 * S:
+                p["dragging"] = True
+                self.ghost = self.app.make_ghost(p["it"], self.bg)
+            if self.ghost:
+                self.ghost.geometry("+%d+%d" % (e.x_root + 12, e.y_root + 8))
+
+    def on_release(self, e):
+        p, self.press = self.press, None
+        if self.ghost:
+            self.ghost.destroy()
+            self.ghost = None
+        if p and p["reg"] == "item" and p["dragging"]:
+            self.app.drop_internal(p["it"], self, e.x_root, e.y_root)
+        if p and p["reg"] in ("title", "grip"):
+            self.app.save_soon()
+        place_above_desktop(self.hwnd, self.app.fence_hwnds())
+
+    def toggle_roll(self):
+        self.d["rolled"] = not self.d.get("rolled")
+        self.apply_geometry()
+        self.app.save_soon()
+
+    def on_double(self, e):
+        reg, it = self.region(e.x, e.y)
+        if reg == "title":
+            self.toggle_roll()
+        elif reg == "item":
+            self.app.open_path(it["path"])
+
+    def on_wheel(self, delta):
+        if self.d.get("rolled"):
+            return
+        self.scroll -= int(delta / 120 * self.layout()[1] * 0.6)
+        self.redraw()
+
+    # ── 右鍵選單 ──
+    def on_menu(self, e):
+        reg, it = self.region(e.x, e.y)
+        app, tk = self.app, self.app.tk
+        m = tk.Menu(self.win, tearoff=0)
+        if reg == "item":
+            self.selected = it["path"]
+            self.redraw()
+            path = it["path"]
+            m.add_command(label="開啟", command=lambda: app.open_path(path))
+            m.add_command(label="開啟檔案位置", command=lambda: app.reveal(path))
+            m.add_separator()
+            m.add_command(label="放回桌面", command=lambda: app.move_paths([path], None))
+            sub = tk.Menu(m, tearoff=0)
+            for f in app.fences:
+                if f is not self:
+                    sub.add_command(label=f.name, command=lambda f=f: app.move_paths([path], f))
+            m.add_cascade(label="移到柵欄", menu=sub,
+                          state="normal" if len(app.fences) > 1 else "disabled")
+            m.add_command(label="重新命名…", command=lambda: app.rename_item(self, path))
+            m.add_command(label="刪除（送資源回收筒）", command=lambda: app.delete_item(self, path))
+        else:
+            m.add_command(label="收合" if not self.d.get("rolled") else "展開",
+                          command=self.toggle_roll)
+            m.add_command(label="重新命名柵欄…", command=lambda: app.rename_fence(self))
+            colors = tk.Menu(m, tearoff=0)
+            for label, col in PALETTE:
+                colors.add_command(label=label, command=lambda col=col: app.set_color(self, col))
+            m.add_cascade(label="顏色", menu=colors)
+            sort = tk.Menu(m, tearoff=0)
+            for key, label in (("name", "名稱"), ("type", "類型"), ("mtime", "修改時間（新→舊）")):
+                sort.add_command(label=("● " if self.d.get("sort", "name") == key else "　") + label,
+                                 command=lambda key=key: app.set_sort(self, key))
+            m.add_cascade(label="排序方式", menu=sort)
+            m.add_command(label="在檔案總管開啟", command=lambda: app.open_path(self.folder))
+            if not self.is_portal:
+                m.add_command(label="全部放回桌面", command=lambda: app.empty_fence(self))
+            m.add_command(label="刪除這個柵欄…", command=lambda: app.delete_fence(self))
+            m.add_separator()
+            m.add_command(label="新增柵欄…", command=app.new_fence)
+            m.add_command(label="新增資料夾入口（Portal）…", command=app.new_portal)
+            m.add_separator()
+            m.add_command(label="一鍵整理桌面…", command=app.organize)
+            m.add_command(label="復原上次整理", command=app.undo_last,
+                          state="normal" if app.history else "disabled")
+            m.add_command(label="隱藏／顯示桌面圖示", command=toggle_desktop_icons)
+            m.add_separator()
+            m.add_command(label=("✓ " if app.autostart_enabled() else "　") + "開機自動啟動",
+                          command=app.toggle_autostart)
+            m.add_command(label="編輯設定檔（分類規則）", command=app.edit_config)
+            m.add_command(label="結束 DeskFence", command=app.quit)
+        try:
+            m.tk_popup(e.x_root, e.y_root)
+        finally:
+            m.grab_release()
+
+
+# ───────────────────────── 主程式 ─────────────────────────
+
+class App:
+    def __init__(self):
+        import tkinter as tk
+        import tkinter.font as tkfont
+        from tkinter import messagebox, simpledialog, filedialog
+        self.tk, self.mb, self.sd, self.fd = tk, messagebox, simpledialog, filedialog
+
+        self.cfg = dict(DEFAULTS)
+        self.cfg.update(load_json(CONFIG_PATH, {}))
+        self.history = load_json(HISTORY_PATH, [])
+        self.desktop = desktop_folder()
+
+        root = self.root = tk.Tk()
+        root.withdraw()
+        root.title(APP)
+        self.S = float(self.cfg["scale"] or max(1.0, root.winfo_fpixels("1i") / 96.0))
+        fams = set(tkfont.families(root))
+        fam = next((f for f in ("Microsoft JhengHei UI", "Microsoft JhengHei", "Segoe UI",
+                                "Noto Sans CJK TC", "Arial") if f in fams), "TkDefaultFont")
+        S = self.S
+        self.f_title = tkfont.Font(root=root, family=fam, size=-int(15 * S), weight="bold")
+        self.f_item = tkfont.Font(root=root, family=fam, size=-int(14 * S))
+        self.f_small = tkfont.Font(root=root, family=fam, size=-int(13 * S))
+        self.line_h = self.f_item.metrics("linespace")
+        root.option_add("*Menu.font", (fam, -int(15 * S)))
+        self.icon_px = int(self.cfg["icon_size"] * S)
+        self.icons = IconCache(tk, self.icon_px)
+
+        self.fences = []
+        if not self.cfg["fences"]:
+            self.cfg["fences"].append(self.new_fence_data("我的柵欄", 0))
+        for d in self.cfg["fences"]:
+            self.fences.append(Fence(self, d))
+
+        root.bind_all("<MouseWheel>", self.on_wheel)
+        self._save_job = None
+        root.after(1500, self.poll)
+        root.after(800, self.keep_on_desktop)
+
+    # ── 設定 ──
+    def save_soon(self):
+        if self._save_job:
+            self.root.after_cancel(self._save_job)
+        self._save_job = self.root.after(400, self.save_now)
+
+    def save_now(self):
+        self._save_job = None
+        self.cfg["fences"] = [f.d for f in self.fences]
+        try:
+            save_json(CONFIG_PATH, self.cfg)
+        except OSError as e:
+            print("儲存設定失敗：", e)
+
+    def new_fence_data(self, name, index, ftype="folder", path=None):
+        S = self.S
+        w, h = int(340 * S), int(250 * S)
+        l, t, r, b = work_area()
+        cols = max(1, (r - l - 40) // (w + 20))
+        col, row = index % cols, index // cols
+        d = {"id": uuid.uuid4().hex[:8], "name": name, "type": ftype,
+             "x": l + 24 + col * (w + 20), "y": t + 24 + row * (h + 20), "w": w, "h": h,
+             "color": PALETTE[index % len(PALETTE)][1], "sort": "name"}
+        if path:
+            d["path"] = path
+        return d
+
+    def add_fence(self, name, ftype="folder", path=None):
+        d = self.new_fence_data(name, len(self.fences), ftype, path)
+        f = Fence(self, d)
+        self.fences.append(f)
+        self.save_soon()
+        return f
+
+    def find_fence(self, name):
+        for f in self.fences:
+            if not f.is_portal and sanitize_name(f.name).lower() == sanitize_name(name).lower():
+                return f
+        return None
+
+    def fence_hwnds(self):
+        return [f.hwnd for f in getattr(self, "fences", []) if f.hwnd]
+
+    # ── 定時工作 ──
+    def poll(self):
+        for f in self.fences:
+            f.refresh()
+        self.root.after(1500, self.poll)
+
+    def keep_on_desktop(self):
+        """Win+D、點桌面之後，確保柵欄還在、而且在桌面上面。"""
+        if IS_WIN:
+            desk = foreground_is_desktop()
+            for f in self.fences:
+                if not f.hwnd:
+                    continue
+                if user32.IsIconic(f.hwnd) or not user32.IsWindowVisible(f.hwnd):
+                    user32.ShowWindow(f.hwnd, 4)                 # SW_SHOWNOACTIVATE
+                    desk = True
+                if desk:
+                    place_above_desktop(f.hwnd, self.fence_hwnds())
+        self.root.after(800, self.keep_on_desktop)
+
+    def on_wheel(self, e):
+        w = self.root.winfo_containing(e.x_root, e.y_root)
+        for f in self.fences:
+            if w is f.canvas:
+                f.on_wheel(e.delta)
+
+    # ── 吸附 ──
+    def snap(self, fence, x, y):
+        s = self.cfg["snap"] * self.S
+        w = fence.d["w"]
+        h = fence.TH if fence.d.get("rolled") else fence.d["h"]
+        l, t, r, b = work_area()
+        xs = [(l, 0), (r, w)]
+        ys = [(t, 0), (b, h)]
+        for f in self.fences:
+            if f is fence:
+                continue
+            fx, fy, fw = f.d["x"], f.d["y"], f.d["w"]
+            fh = f.TH if f.d.get("rolled") else f.d["h"]
+            xs += [(fx + fw + 8, 0), (fx - 8, w), (fx, 0), (fx + fw, w)]
+            ys += [(fy + fh + 8, 0), (fy - 8, h), (fy, 0), (fy + fh, h)]
+        for edge, off in xs:
+            if abs(x + off - edge) < s:
+                x = edge - off
+                break
+        for edge, off in ys:
+            if abs(y + off - edge) < s:
+                y = edge - off
+                break
+        return int(x), int(y)
+
+    # ── 檔案操作 ──
+    def protected(self):
+        return [self.cfg["storage_root"]] + [f.folder for f in self.fences]
+
+    def move_paths(self, paths, target):
+        """target 為 None 時放回桌面。"""
+        dest = self.desktop if target is None else target.folder
+        errors = []
+        for p in paths:
+            try:
+                move_into(p, dest, self.protected())
+            except (OSError, shutil.Error) as e:
+                errors.append("%s：%s" % (os.path.basename(p), e))
+        for f in self.fences:
+            f.refresh()
+        if errors:
+            self.mb.showwarning(APP, "有些項目沒有移動：\n\n" + "\n".join(errors[:15]))
+
+    def drop_internal(self, item, source, x, y):
+        target = None
+        for f in self.fences:
+            fx, fy = f.win.winfo_rootx(), f.win.winfo_rooty()
+            if fx <= x < fx + f.win.winfo_width() and fy <= y < fy + f.win.winfo_height():
+                target = f
+                break
+        if target is source:
+            return
+        self.move_paths([item["path"]], target)
+
+    def make_ghost(self, item, bg):
+        g = self.tk.Toplevel(self.root)
+        g.overrideredirect(True)
+        g.attributes("-topmost", True)
+        g.attributes("-alpha", 0.85)
+        lbl = self.tk.Label(g, text="  " + display_name(item["name"]) + "  ", bg=bg,
+                            fg="#f1f2f6", font=self.f_item, padx=6, pady=4)
+        img = self.icons.get(item["path"], item["is_dir"], bg)
+        if img is not None:
+            lbl.configure(image=img, compound="left")
+        lbl.pack()
+        return g
+
+    def open_path(self, path):
+        try:
+            os.startfile(path)
+        except (OSError, AttributeError) as e:
+            self.mb.showwarning(APP, "打不開：%s" % e)
+
+    def reveal(self, path):
+        subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
+
+    def rename_item(self, fence, path):
+        old = os.path.basename(path)
+        new = self.sd.askstring(APP, "新名稱：", initialvalue=old, parent=fence.win)
+        if not new or new == old:
+            return
+        if any(c in INVALID_CHARS for c in new):
+            self.mb.showwarning(APP, "名稱不能包含 %s" % INVALID_CHARS)
+            return
+        dst = os.path.join(os.path.dirname(path), new)
+        if os.path.lexists(dst):
+            self.mb.showwarning(APP, "已經有同名的項目了")
+            return
+        try:
+            os.rename(path, dst)
+        except OSError as e:
+            self.mb.showwarning(APP, "重新命名失敗：%s" % e)
+        fence.refresh()
+
+    def delete_item(self, fence, path):
+        if not self.mb.askyesno(APP, "把「%s」送到資源回收筒？" % os.path.basename(path)):
+            return
+        try:
+            recycle([path])
+        except OSError as e:
+            self.mb.showwarning(APP, str(e))
+        fence.refresh()
+
+    # ── 柵欄管理 ──
+    def ask_name(self, title, initial=""):
+        name = self.sd.askstring(APP, title, initialvalue=initial, parent=self.fences[0].win
+                                 if self.fences else self.root)
+        return name.strip() if name and name.strip() else None
+
+    def new_fence(self):
+        name = self.ask_name("新柵欄的名稱：", "新柵欄")
+        if not name:
+            return
+        if self.find_fence(name):
+            self.mb.showwarning(APP, "已經有叫「%s」的柵欄了" % name)
+            return
+        f = self.add_fence(name)
+        os.makedirs(f.folder, exist_ok=True)
+
+    def new_portal(self):
+        path = self.fd.askdirectory(title="選一個要顯示的資料夾")
+        if not path:
+            return
+        path = os.path.normpath(path)
+        self.add_fence(os.path.basename(path) or path, "portal", path)
+
+    def rename_fence(self, fence):
+        name = self.ask_name("柵欄的新名稱：", fence.name)
+        if not name or name == fence.name:
+            return
+        if not fence.is_portal:
+            other = self.find_fence(name)
+            if other and other is not fence:
+                self.mb.showwarning(APP, "已經有叫「%s」的柵欄了" % name)
+                return
+            old_dir = fence.folder
+            new_dir = os.path.join(self.cfg["storage_root"], sanitize_name(name))
+            if os.path.normcase(old_dir) != os.path.normcase(new_dir):
+                if os.path.exists(new_dir) and os.listdir(new_dir):
+                    self.mb.showwarning(APP, "存放資料夾「%s」已經有東西，換個名字吧" % new_dir)
+                    return
+                try:
+                    if os.path.exists(new_dir):
+                        os.rmdir(new_dir)
+                    if os.path.exists(old_dir):
+                        os.rename(old_dir, new_dir)
+                except OSError as e:
+                    self.mb.showwarning(APP, "改名失敗（可能有檔案正在使用）：%s" % e)
+                    return
+        fence.d["name"] = name
+        fence.refresh(force=True)
+        self.save_soon()
+
+    def set_color(self, fence, col):
+        fence.d["color"] = col
+        fence.redraw()
+        self.save_soon()
+
+    def set_sort(self, fence, key):
+        fence.d["sort"] = key
+        fence.refresh(force=True)
+        self.save_soon()
+
+    def empty_fence(self, fence):
+        items = fence.scan()
+        if not items:
+            return
+        if self.mb.askyesno(APP, "把「%s」裡的 %d 個項目全部放回桌面？" % (fence.name, len(items))):
+            self.move_paths([i["path"] for i in items], None)
+
+    def delete_fence(self, fence):
+        if len(self.fences) <= 1:
+            self.mb.showinfo(APP, "至少要留一個柵欄（右鍵選單要靠它叫出來）。")
+            return
+        if fence.is_portal:
+            if not self.mb.askyesno(APP, "移除這個入口？（資料夾本身不會動）"):
+                return
+        else:
+            items = fence.scan()
+            msg = "刪除柵欄「%s」？" % fence.name
+            if items:
+                msg += "\n裡面的 %d 個項目會先放回桌面。" % len(items)
+            if not self.mb.askyesno(APP, msg):
+                return
+            if items:
+                self.move_paths([i["path"] for i in items], None)
+                if fence.scan():
+                    self.mb.showwarning(APP, "還有項目沒搬走，柵欄先保留。")
+                    return
+            try:
+                os.rmdir(fence.folder)                     # 只刪空資料夾
+            except OSError:
+                pass
+        self.fences.remove(fence)
+        fence.win.destroy()
+        self.save_soon()
+
+    # ── 一鍵整理 ──
+    def organize(self):
+        plan = []
+        try:
+            entries = list(os.scandir(self.desktop))
+        except OSError as e:
+            self.mb.showwarning(APP, "讀不到桌面：%s" % e)
+            return
+        prot = self.protected()
+        for e in entries:
+            try:
+                if is_hidden(e) or any(is_inside(p, e.path) for p in prot):
+                    continue
+                fence = classify(e.name, e.is_dir(), self.cfg["rules"])
+            except OSError:
+                continue
+            if fence:
+                plan.append((e.path, fence))
+        if not plan:
+            self.mb.showinfo(APP, "桌面上沒有符合分類規則的項目。\n"
+                                  "（規則可以在右鍵 →「編輯設定檔」裡改）")
+            return
+        self.confirm_plan(plan)
+
+    def confirm_plan(self, plan):
+        tk, S = self.tk, self.S
+        dlg = tk.Toplevel(self.root)
+        dlg.title("一鍵整理桌面")
+        dlg.attributes("-topmost", True)
+        tk.Label(dlg, text="將會移動 %d 個項目（之後可以「復原上次整理」）：" % len(plan),
+                 font=self.f_item, anchor="w").pack(fill="x", padx=12, pady=(12, 4))
+        frame = tk.Frame(dlg)
+        frame.pack(fill="both", expand=True, padx=12)
+        lb = tk.Listbox(frame, font=self.f_item, width=60, height=min(18, len(plan)))
+        sb = tk.Scrollbar(frame, command=lb.yview)
+        lb.configure(yscrollcommand=sb.set)
+        lb.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        for path, fence in sorted(plan, key=lambda p: (p[1], p[0].lower())):
+            lb.insert("end", "%s　→　%s" % (os.path.basename(path), fence))
+        btns = tk.Frame(dlg)
+        btns.pack(fill="x", padx=12, pady=12)
+
+        def go():
+            dlg.destroy()
+            self.run_plan(plan)
+        tk.Button(btns, text="開始整理", font=self.f_item, command=go, width=12).pack(side="right")
+        tk.Button(btns, text="取消", font=self.f_item, command=dlg.destroy, width=8).pack(
+            side="right", padx=8)
+        dlg.focus_force()
+
+    def run_plan(self, plan):
+        batch, errors = [], []
+        for path, fence_name in plan:
+            f = self.find_fence(fence_name) or self.add_fence(fence_name)
+            try:
+                dst = move_into(path, f.folder, self.protected())
+                batch.append([path, dst])
+            except (OSError, shutil.Error) as e:
+                errors.append("%s：%s" % (os.path.basename(path), e))
+        if batch:
+            self.history.append({"time": time.strftime("%Y-%m-%d %H:%M"), "moves": batch})
+            self.history = self.history[-20:]
+            save_json(HISTORY_PATH, self.history)
+        for f in self.fences:
+            f.refresh()
+        if errors:
+            self.mb.showwarning(APP, "有些項目沒有移動（可能正在使用中）：\n\n" + "\n".join(errors[:15]))
+
+    def undo_last(self):
+        if not self.history:
+            return
+        batch = self.history[-1]
+        if not self.mb.askyesno(APP, "復原 %s 的整理（%d 個項目搬回原位）？"
+                                % (batch["time"], len(batch["moves"]))):
+            return
+        errors = []
+        for src, dst in reversed(batch["moves"]):
+            if not os.path.lexists(dst):
+                continue                                  # 已經被搬走或刪掉，跳過
+            try:
+                target = src if not os.path.lexists(src) else unique_dest(
+                    os.path.dirname(src), os.path.basename(src))
+                shutil.move(dst, target)
+            except (OSError, shutil.Error) as e:
+                errors.append("%s：%s" % (os.path.basename(dst), e))
+        self.history.pop()
+        save_json(HISTORY_PATH, self.history)
+        for f in self.fences:
+            f.refresh()
+        if errors:
+            self.mb.showwarning(APP, "有些項目沒有搬回去：\n\n" + "\n".join(errors[:15]))
+
+    # ── 其他 ──
+    def startup_command(self):
+        if getattr(sys, "frozen", False):
+            return '"%s"' % sys.executable
+        exe = sys.executable
+        pyw = os.path.join(os.path.dirname(exe), "pythonw.exe")
+        return '"%s" "%s"' % (pyw if os.path.exists(pyw) else exe, os.path.abspath(__file__))
+
+    def autostart_enabled(self):
+        if not IS_WIN:
+            return False
+        import winreg
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                                r"Software\Microsoft\Windows\CurrentVersion\Run") as k:
+                winreg.QueryValueEx(k, APP)
+                return True
+        except OSError:
+            return False
+
+    def toggle_autostart(self):
+        if not IS_WIN:
+            return
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"Software\Microsoft\Windows\CurrentVersion\Run", 0,
+                            winreg.KEY_SET_VALUE) as k:
+            if self.autostart_enabled():
+                winreg.DeleteValue(k, APP)
+            else:
+                winreg.SetValueEx(k, APP, 0, winreg.REG_SZ, self.startup_command())
+
+    def edit_config(self):
+        if not self.mb.askyesno(APP, "會用記事本打開 config.json，DeskFence 先結束。\n"
+                                     "改完存檔後再重新開啟就會生效。要繼續嗎？"):
+            return
+        self.save_now()
+        subprocess.Popen(["notepad", CONFIG_PATH])
+        self.root.destroy()
+
+    def quit(self):
+        self.save_now()
+        self.root.destroy()
+
+    def run(self):
+        self.root.mainloop()
+
+
+def main():
+    if IS_WIN:
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        except Exception:
+            try:
+                ctypes.windll.user32.SetProcessDPIAware()
+            except Exception:
+                pass
+        kernel32.CreateMutexW(None, False, "DeskFence_single_instance")
+        if kernel32.GetLastError() == 183:            # ERROR_ALREADY_EXISTS
+            ctypes.windll.user32.MessageBoxW(None, "DeskFence 已經在執行了。", APP, 0x40)
+            return
+    App().run()
+
+
+if __name__ == "__main__":
+    main()
