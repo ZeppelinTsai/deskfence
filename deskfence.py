@@ -714,7 +714,8 @@ class Fence:
         d = self.d
         h = self.TH if d.get("rolled") else d["h"]
         self.win.geometry("%dx%d+%d+%d" % (d["w"], h, d["x"], d["y"]))
-        self.apply_corners(d["w"], h)
+        # 圓角交給 <Configure> 處理：在這裡立刻 SetWindowRgn 會讓 Windows 把「舊位置」
+        # 回報給 tk，蓋掉還沒套用的新位置（同時改位置和大小時，例如從左邊拉）。
 
     def on_configure(self, e):
         self.apply_corners(e.width, e.height)
@@ -918,24 +919,42 @@ class Fence:
             bar_h = max(20 * S, view_h * view_h / (view_h + max_scroll))
             by = self.TH + (view_h - bar_h) * self.scroll / max_scroll
             c.create_rectangle(w - 5 * S, by, w - 2 * S, by + bar_h, fill="#3a3a3a", outline="")
-        g = 12 * S
-        for i in range(2):
-            o = (i + 1) * g / 2
-            c.create_line(w - o, h - 3, w - 3, h - o, fill="#3a3a3a")
 
     # ── 命中判斷 ──
     def region(self, x, y):
-        S = self.app.S
         w = self.canvas.winfo_width()
         h = self.canvas.winfo_height()
+        edge = self.edge_at(x, y, w, h)
+        if edge:
+            self._edge = edge
+            return "resize", None
         if y < self.TH:
             return "title", None
-        if x > w - 16 * S and y > h - 16 * S and not self.d.get("rolled"):
-            return "grip", None
         for (x1, y1, x2, y2), it in self.hits:
             if x1 <= x < x2 and max(y1, self.TH) <= y < y2:
                 return "item", it
         return "empty", None
+
+    def edge_at(self, x, y, w, h):
+        """像一般視窗一樣：滑鼠靠近左／右／下邊框（或兩個下角）就能拉大小。"""
+        S = self.app.S
+        band = 6 * S                       # 邊框感應寬度
+        corner = 14 * S                    # 角落感應範圍
+        rolled = self.d.get("rolled")
+        bottom = not rolled and y >= h - band
+        left, right = x < band, x >= w - band
+        if not rolled and y >= h - corner:
+            if x < corner:
+                return "bl"
+            if x >= w - corner:
+                return "br"
+        if bottom:
+            return "b"
+        if left:
+            return "l"
+        if right:
+            return "r"
+        return None
 
     def set_hover(self, path):
         if path != self.hover:
@@ -945,7 +964,11 @@ class Fence:
     def on_motion(self, e):
         reg, it = self.region(e.x, e.y)
         self.set_hover(it["path"] if it else None)
-        cur = {"grip": "size_nw_se", "title": "fleur"}.get(reg, "")
+        if reg == "resize":
+            cur = {"l": "sb_h_double_arrow", "r": "sb_h_double_arrow", "b": "sb_v_double_arrow",
+                   "bl": "size_ne_sw", "br": "size_nw_se"}[self._edge]
+        else:
+            cur = "fleur" if reg == "title" else ""
         self.canvas.configure(cursor=cur)
 
     # ── 滑鼠 ──
@@ -953,7 +976,7 @@ class Fence:
         reg, it = self.region(e.x, e.y)
         self.press = {"reg": reg, "it": it, "x": e.x_root, "y": e.y_root,
                       "wx": self.d["x"], "wy": self.d["y"], "w": self.d["w"], "h": self.d["h"],
-                      "dragging": False}
+                      "dragging": False, "edge": getattr(self, "_edge", None)}
         ctrl, shift = bool(e.state & 0x4), bool(e.state & 0x1)
         if reg == "item":
             path = it["path"]
@@ -999,9 +1022,16 @@ class Fence:
             x, y = self.app.snap(self, p["wx"] + dx, p["wy"] + dy)
             self.d["x"], self.d["y"] = x, y
             self.win.geometry("+%d+%d" % (x, y))
-        elif p["reg"] == "grip":
-            self.d["w"] = max(int(160 * S), p["w"] + dx)
-            self.d["h"] = max(int(110 * S), p["h"] + dy)
+        elif p["reg"] == "resize":
+            edge, min_w, min_h = p["edge"], int(160 * S), int(110 * S)
+            if "r" in edge:
+                self.d["w"] = max(min_w, p["w"] + dx)
+            if "l" in edge:
+                new_w = max(min_w, p["w"] - dx)
+                self.d["x"] = p["wx"] + (p["w"] - new_w)        # 右邊不動，往左長
+                self.d["w"] = new_w
+            if "b" in edge:
+                self.d["h"] = max(min_h, p["h"] + dy)
             self.apply_geometry()
         elif p["reg"] == "item":
             if not p["dragging"] and abs(dx) + abs(dy) > 6 * S:
@@ -1026,7 +1056,7 @@ class Fence:
         if p and p["reg"] == "title" and abs(e.x_root - p["x"]) < 4 and abs(e.y_root - p["y"]) < 4 \
                 and e.x <= getattr(self, "_arrow_span", (0, 0))[1]:
             self.toggle_roll()                                    # 點小箭頭：收合／展開
-        elif p and p["reg"] in ("title", "grip"):
+        elif p and p["reg"] in ("title", "resize"):
             self.app.save_soon()
         place_above_desktop(self.hwnd, self.app.fence_hwnds())
 
