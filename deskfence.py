@@ -64,6 +64,7 @@ DEFAULTS = {
     "storage_root": os.path.join(os.path.expanduser("~"), "DeskFences"),
     "opacity": 0.70,
     "corner_radius": 5,
+    "explorer_watchdog": True,  # 檔案總管消失超過 10 秒自動重新啟動
     "font": "",            # 空白 = 自動（思源黑體 → 微軟正黑體）；也可以填任何已安裝字型名稱
     "dblclick_hide": True, # 在桌面空白處雙擊 → 隱藏／顯示所有柵欄與桌面圖示    # 柵欄圓角（像素，乘上縮放）；0 = 直角
     "icon_size": 48,
@@ -217,12 +218,37 @@ def desktop_item_count():
     return user32.SendMessageW(lv, 0x1004, 0, 0) if lv else None   # LVM_GETITEMCOUNT
 
 
+def explorer_running():
+    return bool(user32.FindWindowW("Shell_TrayWnd", None))
+
+
+def start_explorer():
+    """獨立啟動 explorer.exe，讓它跟 DeskFence 完全沒有父子關係：
+    透過一個馬上結束的 cmd /c start 啟動（父行程消失），並脫離工作物件。
+    這樣 DeskFence 或啟動它的程式被「結束處理程序樹狀結構」時，檔案總管不會被一起關掉。"""
+    win = os.environ.get("SystemRoot", r"C:\Windows")
+    exe = os.path.join(win, "explorer.exe")
+    cmd = [os.path.join(win, "System32", "cmd.exe"), "/c", "start", "", exe]
+    flags = 0x08000000 | 0x00000200                # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+    try:
+        subprocess.Popen(cmd, creationflags=flags | 0x01000000,         # CREATE_BREAKAWAY_FROM_JOB
+                         close_fds=True, cwd=win)
+    except OSError:                                # 工作物件不允許脫離時，退回一般方式
+        subprocess.Popen(cmd, creationflags=flags, close_fds=True, cwd=win)
+
+
 def restart_explorer():
-    """重新啟動檔案總管（桌面、工作列）。柵欄與系統匣圖示會自己接回去。"""
+    """重新啟動檔案總管（桌面、工作列）。柵欄與系統匣圖示會自己接回去。
+    一定確認檔案總管有回來；沒回來就再啟動一次，避免畫面一片黑。"""
     subprocess.run(["taskkill", "/f", "/im", "explorer.exe"], creationflags=0x08000000)
     time.sleep(0.8)
-    win = os.environ.get("SystemRoot", r"C:\Windows")
-    subprocess.Popen([os.path.join(win, "explorer.exe")])
+    for _ in range(3):
+        start_explorer()
+        for _ in range(20):                        # 最多等 5 秒
+            time.sleep(0.25)
+            if explorer_running():
+                return True
+    return explorer_running()
 
 
 def public_desktop_folder():
@@ -683,6 +709,13 @@ class Fence:
         c.bind("<Button-3>", self.on_menu)
         c.bind("<Motion>", self.on_motion)
         c.bind("<Leave>", lambda e: self.set_hover(None))
+        # 鍵盤：點一下柵欄就拿到焦點，跟檔案總管一樣的快捷鍵
+        c.bind("<Delete>", lambda e: self.key_delete())
+        c.bind("<Control-a>", lambda e: self.select_all())
+        c.bind("<Control-A>", lambda e: self.select_all())
+        c.bind("<F2>", lambda e: self.key_rename())
+        c.bind("<Return>", lambda e: self.key_open())
+        c.bind("<Escape>", lambda e: self.clear_selection())
         c.bind("<Configure>", self.on_configure)
         self._rgn_size = None
         self.refresh(force=True)
@@ -974,6 +1007,10 @@ class Fence:
 
     # ── 滑鼠 ──
     def on_press(self, e):
+        try:
+            self.canvas.focus_force()                       # 讓 Delete／Ctrl+A 等按鍵送到這個柵欄
+        except Exception:
+            pass
         reg, it = self.region(e.x, e.y)
         self.press = {"reg": reg, "it": it, "x": e.x_root, "y": e.y_root,
                       "wx": self.d["x"], "wy": self.d["y"], "w": self.d["w"], "h": self.d["h"],
@@ -1012,6 +1049,27 @@ class Fence:
     def select_all(self):
         self.selected = {i["path"] for i in self.items}
         self.redraw()
+
+    def clear_selection(self):
+        if self.selected:
+            self.selected = set()
+            self.redraw()
+
+    def key_delete(self):
+        paths = self.selected_paths()
+        if paths:
+            self.app.delete_items(self, paths, confirm=False)   # 跟檔案總管一樣：直接送回收筒
+
+    def key_rename(self):
+        paths = self.selected_paths()
+        if len(paths) == 1:
+            self.app.rename_item(self, paths[0])
+
+    def key_open(self):
+        paths = self.selected_paths()
+        if 0 < len(paths) <= 15:
+            for q in paths:
+                self.app.open_path(q)
 
     def on_drag(self, e):
         p = self.press
@@ -1490,7 +1548,26 @@ class App:
                     desk = True
                 if desk:
                     place_above_desktop(f.hwnd, self.fence_hwnds())
+        self.watch_explorer()
         self.root.after(800, self.keep_on_desktop)
+
+    def watch_explorer(self):
+        """檔案總管（桌面＋工作列）消失超過 10 秒就幫忙重新啟動，免得畫面一片黑。"""
+        if not IS_WIN or not self.cfg.get("explorer_watchdog", True):
+            return
+        now = time.time()
+        if explorer_running():
+            self._explorer_gone = None
+            return
+        if not getattr(self, "_explorer_gone", None):
+            self._explorer_gone = now
+            self._explorer_kick = 0
+        elif now - self._explorer_gone > 10 and now - self._explorer_kick > 20:
+            self._explorer_kick = now
+            try:
+                start_explorer()
+            except OSError:
+                pass
 
     def on_wheel(self, e):
         w = self.root.winfo_containing(e.x_root, e.y_root)
@@ -1653,11 +1730,11 @@ class App:
     def delete_item(self, fence, path):
         self.delete_items(fence, [path])
 
-    def delete_items(self, fence, paths):
+    def delete_items(self, fence, paths, confirm=True):
         if not paths:
             return
         what = ("「%s」" % os.path.basename(paths[0])) if len(paths) == 1 else "這 %d 個項目" % len(paths)
-        if not self.mb.askyesno(APP, "把%s送到資源回收筒？" % what):
+        if confirm and not self.mb.askyesno(APP, "把%s送到資源回收筒？" % what):
             return
         try:
             recycle(paths)
