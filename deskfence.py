@@ -64,6 +64,7 @@ DEFAULTS = {
     "storage_root": os.path.join(os.path.expanduser("~"), "DeskFences"),
     "opacity": 0.70,
     "corner_radius": 5,
+    "font": "",            # 空白 = 自動（思源黑體 → 微軟正黑體）；也可以填任何已安裝字型名稱
     "dblclick_hide": True, # 在桌面空白處雙擊 → 隱藏／顯示所有柵欄與桌面圖示    # 柵欄圓角（像素，乘上縮放）；0 = 直角
     "icon_size": 48,
     "scale": 0,            # 0 = 依 DPI 自動
@@ -1379,19 +1380,22 @@ class App:
         root.title(APP)
         self.S = float(self.cfg["scale"] or max(1.0, root.winfo_fpixels("1i") / 96.0))
         fams = set(tkfont.families(root))
-        fam = next((f for f in ("Microsoft JhengHei UI", "Microsoft JhengHei", "Segoe UI",
-                                "Noto Sans CJK TC", "Arial") if f in fams), "TkDefaultFont")
+        # 字型：優先用思源黑體（Google 版叫 Noto Sans TC）；等寬英文字型沒有中文字，
+        # 中文會被 tk 退回新細明體，所以柵欄也直接用思源黑體。設定檔的 "font" 可以指定別的。
+        prefer = ([self.cfg["font"]] if self.cfg.get("font") else []) + [
+            "Noto Sans TC", "Source Han Sans TC", "思源黑體", "Source Han Sans",
+            "Noto Sans CJK TC", "Microsoft JhengHei UI", "Microsoft JhengHei", "Segoe UI", "Arial"]
+        fam = next((f for f in prefer if f in fams), "TkDefaultFont")
+        self.font_family = fam
         S = self.S
         self.f_title = tkfont.Font(root=root, family=fam, size=-int(15 * S), weight="bold")
         self.f_item = tkfont.Font(root=root, family=fam, size=-int(14 * S))
         self.f_small = tkfont.Font(root=root, family=fam, size=-int(13 * S))
         root.option_add("*Menu.font", (fam, -int(15 * S)))
-        # 柵欄本身用等寬字（終端機風格），中文會自動退回系統字型
-        mono = next((f for f in ("Cascadia Mono", "Cascadia Code", "Consolas", "Courier New")
-                     if f in fams), fam)
-        self.fm_title = tkfont.Font(root=root, family=mono, size=-int(14 * S), weight="bold")
-        self.fm_item = tkfont.Font(root=root, family=mono, size=-int(13 * S))
-        self.fm_small = tkfont.Font(root=root, family=mono, size=-int(12 * S))
+        root.option_add("*Font", (fam, -int(14 * S)))           # 對話框、按鈕也一起換
+        self.fm_title = tkfont.Font(root=root, family=fam, size=-int(14 * S), weight="bold")
+        self.fm_item = tkfont.Font(root=root, family=fam, size=-int(13 * S))
+        self.fm_small = tkfont.Font(root=root, family=fam, size=-int(12 * S))
         self.line_h = self.fm_item.metrics("linespace")
         # 舊版配色（彩色底／彩色強調色）→ 灰階，透明度 70%
         if self.cfg.get("theme_version", 0) < THEME_VERSION:
