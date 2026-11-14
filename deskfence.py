@@ -17,6 +17,7 @@ DeskFence 桌面柵欄（Windows）
 只用 Python 標準函式庫（tkinter + ctypes），不用另外安裝套件。
 設定與紀錄：%APPDATA%\\DeskFence\\config.json、history.json
 """
+import collections
 import ctypes
 import json
 import os
@@ -541,7 +542,7 @@ class Fence:
                         shell32.DragQueryFileW(hdrop, i, buf, ln)
                         paths.append(buf.value)
                     shell32.DragFinish(hdrop)
-                    self.app.root.after(0, lambda: self.app.move_paths(paths, self))
+                    self.app.later(lambda: self.app.move_paths(paths, self))   # 不能在這裡直接呼叫 tk
                     return 0
                 return user32.CallWindowProcW(self._oldproc, hwnd, msg, wp, lp)
 
@@ -819,6 +820,7 @@ class Fence:
                           state="normal" if app.history else "disabled")
             m.add_command(label="隱藏／顯示桌面圖示", command=toggle_desktop_icons)
             m.add_separator()
+            m.add_command(label="設定…", command=app.open_settings)
             m.add_command(label=("✓ " if app.autostart_enabled() else "　") + "開機自動啟動",
                           command=app.toggle_autostart)
             m.add_command(label="編輯設定檔（分類規則）", command=app.edit_config)
@@ -904,13 +906,15 @@ class Tray:
         def proc(hwnd, msg, wp, lp):
             if msg == self.WM_TRAY:
                 ev = lp & 0xFFFF
+                # 注意：這裡是 Windows 回呼，不能直接呼叫 tkinter（會讓 Python 當掉），
+                # 一律丟進佇列，由 tk 主迴圈去執行。
                 if ev == 0x0205:                                     # WM_RBUTTONUP
-                    self.app.root.after(0, self.show_menu)
-                elif ev == 0x0203:                                   # WM_LBUTTONDBLCLK
-                    self.app.root.after(0, self.app.show_all)
+                    self.app.later(self.show_menu)
+                elif ev == 0x0202:                                   # WM_LBUTTONUP
+                    self.app.later(self.app.open_settings)
                 return 0
             if msg and msg == self.taskbar_created:                  # explorer 重開，要重新加圖示
-                self.app.root.after(0, self.add)
+                self.app.later(self.add)
                 return 0
             return user32.DefWindowProcW(hwnd, msg, wp, lp)
 
@@ -953,6 +957,7 @@ class Tray:
     def show_menu(self):
         app, tk = self.app, self.app.tk
         m = tk.Menu(app.root, tearoff=0)
+        m.add_command(label="設定…", command=app.open_settings)
         m.add_command(label="顯示所有柵欄", command=app.show_all)
         m.add_command(label="新增柵欄…", command=app.new_fence)
         m.add_command(label="新增資料夾入口（Portal）…", command=app.new_portal)
@@ -1016,6 +1021,9 @@ class App:
             self.fences.append(Fence(self, d))
 
         root.bind_all("<MouseWheel>", self.on_wheel)
+        self._pending = collections.deque()
+        self.settings_win = None
+        root.after(50, self.pump)
         self.tray = Tray(self)
         self.fix_autostart_path()
         self._save_job = None
@@ -1432,6 +1440,102 @@ class App:
                 self.set_autostart(True)
         except OSError:
             pass
+
+    # ── 從 Windows 回呼排進來的工作 ──
+    def later(self, fn):
+        """可以在 WNDPROC 裡安全呼叫：只放進佇列，不碰 tkinter。"""
+        self._pending.append(fn)
+
+    def pump(self):
+        while self._pending:
+            fn = self._pending.popleft()
+            try:
+                fn()
+            except Exception as e:
+                print("執行失敗：", e)
+        self.root.after(50, self.pump)
+
+    # ── 設定視窗 ──
+    def open_settings(self):
+        tk = self.tk
+        if self.settings_win is not None and self.settings_win.winfo_exists():
+            self.settings_win.deiconify()
+            self.settings_win.lift()
+            self.settings_win.focus_force()
+            return
+        S = self.S
+        w = self.settings_win = tk.Toplevel(self.root)
+        w.title("DeskFence 設定")
+        w.resizable(False, False)
+        w.attributes("-topmost", True)
+        ico = resource_path("deskfence.ico")
+        if os.path.exists(ico):
+            try:
+                w.iconbitmap(ico)
+            except Exception:
+                pass
+        pad = int(14 * S)
+        body = tk.Frame(w, padx=pad, pady=pad)
+        body.pack(fill="both", expand=True)
+
+        def section(text):
+            tk.Label(body, text=text, font=self.f_title, anchor="w").pack(
+                fill="x", pady=(int(8 * S), int(4 * S)))
+
+        section("一般")
+        auto = tk.BooleanVar(master=w, value=self.autostart_enabled())
+
+        def on_auto():
+            self.set_autostart(auto.get())
+            auto.set(self.autostart_enabled())                       # 寫入失敗就跳回原狀
+        tk.Checkbutton(body, text="開機時自動啟動 DeskFence", variable=auto, command=on_auto,
+                       font=self.f_item, anchor="w").pack(fill="x")
+
+        section("外觀")
+        row = tk.Frame(body)
+        row.pack(fill="x")
+        tk.Label(row, text="柵欄不透明度", font=self.f_item).pack(side="left")
+        op = tk.IntVar(master=w, value=int(round(self.cfg["opacity"] * 100)))
+
+        def on_op(_=None):
+            v = max(30, min(100, op.get())) / 100.0
+            self.cfg["opacity"] = v
+            for f in self.fences:
+                try:
+                    f.win.attributes("-alpha", v)
+                except Exception:
+                    pass
+            self.save_soon()
+        tk.Scale(row, from_=30, to=100, orient="horizontal", variable=op, command=on_op,
+                 length=int(220 * S), font=self.f_small, showvalue=True).pack(side="left",
+                                                                             padx=int(8 * S))
+        tk.Button(body, text="隱藏／顯示桌面圖示", font=self.f_item,
+                  command=toggle_desktop_icons).pack(anchor="w", pady=(int(6 * S), 0))
+
+        section("檔案")
+        tk.Label(body, text="柵欄存放位置：", font=self.f_small, anchor="w").pack(fill="x")
+        tk.Label(body, text=self.cfg["storage_root"], font=self.f_small, anchor="w",
+                 fg="#555").pack(fill="x")
+        btns = tk.Frame(body)
+        btns.pack(fill="x", pady=(int(6 * S), 0))
+        tk.Button(btns, text="開啟存放資料夾", font=self.f_item,
+                  command=lambda: self.open_path(self.cfg["storage_root"])).pack(side="left")
+        tk.Button(btns, text="編輯分類規則…", font=self.f_item,
+                  command=self.edit_config).pack(side="left", padx=int(8 * S))
+
+        bottom = tk.Frame(w, padx=pad, pady=int(10 * S))
+        bottom.pack(fill="x")
+        tk.Button(bottom, text="結束 DeskFence", font=self.f_item,
+                  command=self.quit).pack(side="left")
+        tk.Button(bottom, text="關閉", font=self.f_item, width=8,
+                  command=w.destroy).pack(side="right")
+
+        w.update_idletasks()
+        l, t, r, b = work_area()                                     # 放在右下角（靠近系統匣）
+        x = r - w.winfo_reqwidth() - int(16 * S)
+        y = b - w.winfo_reqheight() - int(48 * S)
+        w.geometry("+%d+%d" % (max(l, x), max(t, y)))
+        w.focus_force()
 
     def show_all(self):
         for f in self.fences:
