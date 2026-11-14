@@ -37,8 +37,14 @@ DATA_DIR = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), AP
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
 HISTORY_PATH = os.path.join(DATA_DIR, "history.json")
 
-PALETTE = [("墨黑", "#1f2128"), ("深藍", "#1c2a44"), ("森綠", "#1e382c"),
-           ("酒紅", "#3d1e29"), ("葡萄紫", "#2d2344"), ("咖啡", "#382c21"), ("石板灰", "#2f3540")]
+# 終端機風格：底色一律近黑，「顏色」是標題提示字元與底線的強調色（Windows Terminal 配色）
+TERM_BG = "#0c0c0c"
+TERM_TITLE_BG = "#141414"
+TERM_FG = "#cccccc"
+TERM_DIM = "#767676"
+PALETTE = [("終端綠", "#16c60c"), ("青", "#61d6d6"), ("藍", "#3b78ff"), ("黃", "#f9f1a5"),
+           ("紫", "#b4009e"), ("紅", "#e74856"), ("白", "#f2f2f2")]
+OLD_PALETTE = ["#1f2128", "#1c2a44", "#1e382c", "#3d1e29", "#2d2344", "#382c21", "#2f3540"]
 
 DEFAULT_RULES = [
     {"fence": "捷徑", "ext": [".lnk", ".url"]},
@@ -58,6 +64,7 @@ DEFAULT_RULES = [
 DEFAULTS = {
     "storage_root": os.path.join(os.path.expanduser("~"), "DeskFences"),
     "opacity": 0.93,
+    "corner_radius": 5,    # 柵欄圓角（像素，乘上縮放）；0 = 直角
     "icon_size": 48,
     "scale": 0,            # 0 = 依 DPI 自動
     "snap": 12,            # 吸附距離（像素，乘上縮放）
@@ -168,6 +175,39 @@ def elevated_move(pairs):
     return r.returncode == 0
 
 
+RECYCLE_LNK = "資源回收筒.lnk"
+RECYCLE_CLSID = "{645FF040-5081-101B-9F08-00AA002F954E}"
+
+
+def make_recycle_shortcut(folder):
+    """在 folder 建一個打開資源回收筒的捷徑（圖示用系統的回收筒圖示）。"""
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, RECYCLE_LNK)
+    win = os.environ.get("SystemRoot", r"C:\Windows")
+    ps = ("$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:DF_LNK); "
+          "$s.TargetPath = $env:DF_EXPLORER; $s.Arguments = 'shell:RecycleBinFolder'; "
+          "$s.IconLocation = $env:DF_ICON; $s.Description = '資源回收筒'; $s.Save()")
+    env = dict(os.environ, DF_LNK=path, DF_EXPLORER=os.path.join(win, "explorer.exe"),
+               DF_ICON=os.path.join(win, "System32", "imageres.dll") + ",-55")
+    subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], env=env,
+                   creationflags=0x08000000, check=True)
+    if not os.path.exists(path):
+        raise OSError("建立捷徑失敗")
+    return path
+
+
+def set_desktop_recycle_bin_visible(visible):
+    """顯示／隱藏桌面上原本的資源回收筒圖示（跟「桌面圖示設定」裡的勾選是同一個設定）。"""
+    if not IS_WIN:
+        return
+    import winreg
+    base = r"Software\Microsoft\Windows\CurrentVersion\Explorer\HideDesktopIcons"
+    for sub in ("NewStartPanel", "ClassicStartMenu"):
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, base + "\\" + sub) as k:
+            winreg.SetValueEx(k, RECYCLE_CLSID, 0, winreg.REG_DWORD, 0 if visible else 1)
+    shell32.SHChangeNotify(0x08000000, 0, None, None)       # SHCNE_ASSOCCHANGED：讓桌面重新整理
+
+
 def public_desktop_folder():
     if IS_WIN:
         try:
@@ -274,6 +314,9 @@ if IS_WIN:
     _sig(gdi32.DeleteObject, wintypes.BOOL, H)
     _sig(gdi32.DeleteDC, wintypes.BOOL, H)
     _sig(gdi32.CreateSolidBrush, H, wintypes.DWORD)
+    _sig(gdi32.CreateRoundRectRgn, H, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+         ctypes.c_int, ctypes.c_int)
+    _sig(user32.SetWindowRgn, ctypes.c_int, H, H, wintypes.BOOL)
     _sig(shell32.DragAcceptFiles, None, H, wintypes.BOOL)
     _sig(shell32.DragQueryFileW, wintypes.UINT, H, wintypes.UINT, wintypes.LPWSTR, wintypes.UINT)
     _sig(shell32.DragFinish, None, H)
@@ -538,6 +581,8 @@ class Fence:
         self.hwnd = toplevel_hwnd(self.win)
         make_toolwindow(self.hwnd)
         self.enable_drop()
+        self._rgn_size = None
+        self.apply_corners(self.d["w"], self.TH if self.d.get("rolled") else self.d["h"])
         c = self.canvas
         c.bind("<ButtonPress-1>", self.on_press)
         c.bind("<B1-Motion>", self.on_drag)
@@ -546,7 +591,8 @@ class Fence:
         c.bind("<Button-3>", self.on_menu)
         c.bind("<Motion>", self.on_motion)
         c.bind("<Leave>", lambda e: self.set_hover(None))
-        c.bind("<Configure>", lambda e: self.redraw())
+        c.bind("<Configure>", self.on_configure)
+        self._rgn_size = None
         self.refresh(force=True)
         place_above_desktop(self.hwnd, app.fence_hwnds())
 
@@ -567,12 +613,35 @@ class Fence:
 
     @property
     def bg(self):
-        return self.d.get("color", PALETTE[0][1])
+        return self.app.cfg.get("bg") or TERM_BG
+
+    @property
+    def accent(self):
+        return self.d.get("color") or PALETTE[0][1]
 
     def apply_geometry(self):
         d = self.d
         h = self.TH if d.get("rolled") else d["h"]
         self.win.geometry("%dx%d+%d+%d" % (d["w"], h, d["x"], d["y"]))
+        self.apply_corners(d["w"], h)
+
+    def on_configure(self, e):
+        self.apply_corners(e.width, e.height)
+        self.redraw()
+
+    def apply_corners(self, w, h, force=False):
+        """圓角：用視窗區域裁切（Windows 11 內建圓角在半透明視窗上幾乎看不出來）。"""
+        if not IS_WIN or not getattr(self, "hwnd", None):
+            return
+        if not force and self._rgn_size == (w, h):
+            return
+        self._rgn_size = (w, h)
+        r = max(0, int(round(self.app.cfg.get("corner_radius", 5) * self.app.S)))
+        if r:
+            rgn = gdi32.CreateRoundRectRgn(0, 0, w + 1, h + 1, r * 2, r * 2)
+        else:
+            rgn = None
+        user32.SetWindowRgn(self.hwnd, rgn, True)       # 系統接手 rgn，不用自己刪
 
     # ── 拖放進來（WM_DROPFILES） ──
     def enable_drop(self):
@@ -677,8 +746,32 @@ class Fence:
     def wrap(self, text, width):
         k = (text, width)
         if k not in self.wrap_cache:
-            self.wrap_cache[k] = wrap_lines(self.app.f_item.measure, text, width)
+            self.wrap_cache[k] = wrap_lines(self.app.fm_item.measure, text, width)
         return self.wrap_cache[k]
+
+    def draw_header(self, w, h):
+        """終端機風格的標題列：> 名稱 ……… 數量，底下一條強調色細線。"""
+        app, c, S = self.app, self.canvas, self.app.S
+        c.create_rectangle(0, 0, w, self.TH, fill=TERM_TITLE_BG, outline="")
+        x = 10 * S
+        if self.d.get("rolled"):
+            c.create_text(x, self.TH / 2, text="▸", anchor="w", font=app.fm_small, fill=TERM_DIM)
+            x += app.fm_small.measure("▸ ")
+        prompt = "⤴" if self.is_portal else ">"
+        c.create_text(x, self.TH / 2, text=prompt, anchor="w", font=app.fm_title, fill=self.accent)
+        x += app.fm_title.measure(prompt + " ")
+        count = str(len(self.items))
+        right = w - 10 * S - app.fm_small.measure(count) - 8 * S
+        name = self.name
+        while name and app.fm_title.measure(name) > right - x:
+            name = name[:-1]
+        if name != self.name:
+            name = name[:-1] + "…"
+        c.create_text(x, self.TH / 2, text=name, anchor="w", font=app.fm_title, fill=TERM_FG)
+        self._name_span = (x, x + app.fm_title.measure(name), right)
+        c.create_text(w - 10 * S, self.TH / 2, text=count, anchor="e", font=app.fm_small,
+                      fill=TERM_DIM)
+        c.create_line(0, self.TH - 1, w, self.TH - 1, fill=lerp_color(TERM_BG, self.accent, 0.55))
 
     def redraw(self):
         app, c, S = self.app, self.canvas, self.app.S
@@ -687,16 +780,9 @@ class Fence:
         if w <= 1 or h <= 1:
             w, h = self.d["w"], self.TH if self.d.get("rolled") else self.d["h"]
         bg = self.bg
-        title_bg = lerp_color(bg, "#ffffff", 0.08)
         c.configure(bg=bg)
-        c.create_rectangle(0, 0, w, self.TH, fill=title_bg, outline="")
-        title = ("⤴ " if self.is_portal else "") + self.name
-        c.create_text(w / 2, self.TH / 2, text=title, font=app.f_title, fill="#f3f4f8")
-        c.create_text(w - 10 * S, self.TH / 2, text=str(len(self.items)), anchor="e",
-                      font=app.f_small, fill="#9da2b3")
         if self.d.get("rolled"):
-            c.create_text(10 * S, self.TH / 2, text="▸", anchor="w", font=app.f_small,
-                          fill="#9da2b3")
+            self.draw_header(w, h)
             return
         self.hits = []
         view_h = h - self.TH
@@ -705,12 +791,12 @@ class Fence:
         if not self.items:
             hint = ("資料夾是空的" if self.is_portal else
                     "把檔案拖進來\n或按右鍵 →「一鍵整理桌面」")
-            c.create_text(w / 2, self.TH + view_h / 2, text=hint, font=app.f_item,
-                          fill="#8d91a2", justify="center")
+            c.create_text(w / 2, self.TH + view_h / 2, text=hint, font=app.fm_item,
+                          fill=TERM_DIM, justify="center")
         cw, ch, cols, x0, pad = self.layout()
         ic = app.icon_px
-        sel_col = lerp_color(bg, "#ffffff", 0.20)
-        hov_col = lerp_color(bg, "#ffffff", 0.10)
+        sel_col = lerp_color(bg, self.accent, 0.18)
+        hov_col = lerp_color(bg, "#ffffff", 0.09)
         for idx, it in enumerate(self.items):
             r, col = divmod(idx, cols)
             x = x0 + col * cw
@@ -730,27 +816,23 @@ class Fence:
             else:
                 ext = "📁" if it["is_dir"] else (os.path.splitext(it["name"])[1][1:5].upper() or "?")
                 c.create_rectangle(cx - ic / 2.6, y + 6 * S, cx + ic / 2.6, y + 6 * S + ic,
-                                   fill="#3b3f4d", outline="#596074")
-                c.create_text(cx, y + 6 * S + ic / 2, text=ext, font=app.f_small, fill="#e8e9ef")
+                                   fill="#1e1e1e", outline="#3a3a3a")
+                c.create_text(cx, y + 6 * S + ic / 2, text=ext, font=app.fm_small, fill=TERM_FG)
             lines = self.wrap(display_name(it["name"]), cw - int(8 * S))
             ty = y + 10 * S + ic
             for i, line in enumerate(lines):
-                yy = ty + i * app.line_h
-                c.create_text(cx + 1, yy + 1, text=line, font=app.f_item, fill="#000000", anchor="n")
-                c.create_text(cx, yy, text=line, font=app.f_item, fill="#f1f2f6", anchor="n")
-        # 標題列蓋回去（捲動時內容不要壓到標題）
-        c.create_rectangle(0, 0, w, self.TH, fill=title_bg, outline="")
-        c.create_text(w / 2, self.TH / 2, text=title, font=app.f_title, fill="#f3f4f8")
-        c.create_text(w - 10 * S, self.TH / 2, text=str(len(self.items)), anchor="e",
-                      font=app.f_small, fill="#9da2b3")
+                c.create_text(cx, ty + i * app.line_h, text=line, font=app.fm_item, fill=TERM_FG,
+                              anchor="n")
+        # 標題列最後畫（捲動時內容不要壓到標題）
+        self.draw_header(w, h)
         if max_scroll:
             bar_h = max(20 * S, view_h * view_h / (view_h + max_scroll))
             by = self.TH + (view_h - bar_h) * self.scroll / max_scroll
-            c.create_rectangle(w - 5 * S, by, w - 2 * S, by + bar_h, fill="#6b7082", outline="")
-        g = 14 * S
-        for i in range(3):
-            o = (i + 1) * g / 3
-            c.create_line(w - o, h - 2, w - 2, h - o, fill="#6b7082")
+            c.create_rectangle(w - 5 * S, by, w - 2 * S, by + bar_h, fill="#3a3a3a", outline="")
+        g = 12 * S
+        for i in range(2):
+            o = (i + 1) * g / 2
+            c.create_line(w - o, h - 3, w - 3, h - o, fill="#3a3a3a")
 
     # ── 命中判斷 ──
     def region(self, x, y):
@@ -830,9 +912,53 @@ class Fence:
     def on_double(self, e):
         reg, it = self.region(e.x, e.y)
         if reg == "title":
-            self.toggle_roll()
+            x1, x2, _ = getattr(self, "_name_span", (0, 0, 0))
+            if x1 - 4 * self.app.S <= e.x <= x2 + 4 * self.app.S:
+                self.start_rename()
+            else:
+                self.toggle_roll()
         elif reg == "item":
             self.app.open_path(it["path"])
+
+    def start_rename(self):
+        """在標題列上直接改名：Enter 確定、Esc 取消、點別的地方也會確定。"""
+        if getattr(self, "_editor", None):
+            return
+        app, S, tk = self.app, self.app.S, self.app.tk
+        x1, _, right = self._name_span
+        var = tk.StringVar(master=self.win, value=self.name)
+        ent = tk.Entry(self.canvas, textvariable=var, font=app.fm_title, relief="flat", bd=0,
+                       bg=lerp_color(TERM_BG, "#ffffff", 0.12), fg=TERM_FG,
+                       insertbackground=self.accent, selectbackground=self.accent,
+                       selectforeground=TERM_BG, highlightthickness=1,
+                       highlightcolor=self.accent, highlightbackground=self.accent)
+        wid = self.canvas.create_window(x1 - 3 * S, self.TH / 2, window=ent, anchor="w",
+                                        width=max(80 * S, right - x1 + 3 * S),
+                                        height=self.TH - 8 * S)
+        self._editor = (ent, wid)
+        done = {"v": False}
+
+        def finish(commit):
+            if done["v"]:
+                return
+            done["v"] = True
+            new = var.get().strip()
+            self._editor = None
+            ent.destroy()
+            self.canvas.delete(wid)
+            if commit and new and new != self.name:
+                app.rename_fence(self, new)
+            else:
+                self.redraw()
+
+        ent.bind("<Return>", lambda e: finish(True))
+        ent.bind("<KP_Enter>", lambda e: finish(True))
+        ent.bind("<Escape>", lambda e: finish(False))
+        ent.bind("<FocusOut>", lambda e: finish(True))
+        self.win.focus_force()
+        ent.focus_force()
+        ent.select_range(0, "end")
+        ent.icursor("end")
 
     def on_wheel(self, delta):
         if self.d.get("rolled"):
@@ -864,17 +990,28 @@ class Fence:
         else:
             m.add_command(label="收合" if not self.d.get("rolled") else "展開",
                           command=self.toggle_roll)
-            m.add_command(label="重新命名柵欄…", command=lambda: app.rename_fence(self))
+            m.add_command(label="重新命名柵欄（或雙擊名稱）", command=self.start_rename)
             colors = tk.Menu(m, tearoff=0)
             for label, col in PALETTE:
                 colors.add_command(label=label, command=lambda col=col: app.set_color(self, col))
-            m.add_cascade(label="顏色", menu=colors)
+            m.add_cascade(label="強調色", menu=colors)
+            op = tk.Menu(m, tearoff=0)
+            cur = int(round(app.cfg["opacity"] * 100))
+            for v in (100, 95, 90, 85, 80, 70, 60, 50):
+                op.add_command(label=("● " if abs(cur - v) < 3 else "　") + "%d%%" % v,
+                               command=lambda v=v: app.set_opacity(v / 100.0))
+            op.add_separator()
+            op.add_command(label="更多設定…", command=app.open_settings)
+            m.add_cascade(label="透明度", menu=op)
             sort = tk.Menu(m, tearoff=0)
             for key, label in (("name", "名稱"), ("type", "類型"), ("mtime", "修改時間（新→舊）")):
                 sort.add_command(label=("● " if self.d.get("sort", "name") == key else "　") + label,
                                  command=lambda key=key: app.set_sort(self, key))
             m.add_cascade(label="排序方式", menu=sort)
             m.add_command(label="在檔案總管開啟", command=lambda: app.open_path(self.folder))
+            if not self.is_portal and not app.recycle_bin_fence():
+                m.add_command(label="把資源回收筒放進這裡",
+                              command=lambda: app.put_recycle_bin(self))
             if not self.is_portal:
                 m.add_command(label="全部放回桌面", command=lambda: app.empty_fence(self))
             m.add_command(label="刪除這個柵欄…", command=lambda: app.delete_fence(self))
@@ -1077,8 +1214,18 @@ class App:
         self.f_title = tkfont.Font(root=root, family=fam, size=-int(15 * S), weight="bold")
         self.f_item = tkfont.Font(root=root, family=fam, size=-int(14 * S))
         self.f_small = tkfont.Font(root=root, family=fam, size=-int(13 * S))
-        self.line_h = self.f_item.metrics("linespace")
         root.option_add("*Menu.font", (fam, -int(15 * S)))
+        # 柵欄本身用等寬字（終端機風格），中文會自動退回系統字型
+        mono = next((f for f in ("Cascadia Mono", "Cascadia Code", "Consolas", "Courier New")
+                     if f in fams), fam)
+        self.fm_title = tkfont.Font(root=root, family=mono, size=-int(14 * S), weight="bold")
+        self.fm_item = tkfont.Font(root=root, family=mono, size=-int(13 * S))
+        self.fm_small = tkfont.Font(root=root, family=mono, size=-int(12 * S))
+        self.line_h = self.fm_item.metrics("linespace")
+        # 舊版的深色底色 → 換成終端機強調色
+        for i, d in enumerate(self.cfg["fences"]):
+            if d.get("color") in OLD_PALETTE or not d.get("color"):
+                d["color"] = PALETTE[i % len(PALETTE)][1]
         self.icon_px = int(self.cfg["icon_size"] * S)
         self.icons = IconCache(tk, self.icon_px)
 
@@ -1145,6 +1292,7 @@ class App:
     def poll(self):
         for f in self.fences:
             f.refresh()
+        self.check_recycle_bin()
         self.root.after(1500, self.poll)
 
     def keep_on_desktop(self):
@@ -1200,6 +1348,14 @@ class App:
         """target 為 None 時放回桌面。"""
         dest = self.desktop if target is None else target.folder
         errors, need_admin, reserved = [], [], set()
+        if target is None:
+            for p in [p for p in paths if os.path.basename(p) == RECYCLE_LNK]:
+                paths = [q for q in paths if q != p]
+                try:
+                    os.remove(p)
+                except OSError as e:
+                    errors.append("%s：%s" % (RECYCLE_LNK, e))
+            self.check_recycle_bin()
         for p in paths:
             try:
                 move_into(p, dest, self.protected())
@@ -1265,6 +1421,38 @@ class App:
             self.mb.showwarning(APP, "重新命名失敗：%s" % e)
         fence.refresh()
 
+    # ── 資源回收筒 ──
+    def recycle_bin_fence(self):
+        for f in self.fences:
+            if os.path.exists(os.path.join(f.folder, RECYCLE_LNK)):
+                return f
+        return None
+
+    def put_recycle_bin(self, fence, quiet=False):
+        if self.recycle_bin_fence():
+            if not quiet:
+                self.mb.showinfo(APP, "資源回收筒已經在「%s」裡了" % self.recycle_bin_fence().name)
+            return
+        try:
+            make_recycle_shortcut(fence.folder)
+            set_desktop_recycle_bin_visible(False)
+            self.cfg["recycle_bin_in_fence"] = True
+            self.save_soon()
+        except (OSError, subprocess.SubprocessError) as e:
+            if not quiet:
+                self.mb.showwarning(APP, "沒辦法放進柵欄：%s" % e)
+        fence.refresh(force=True)
+
+    def check_recycle_bin(self):
+        """回收筒捷徑被拿掉（刪除、放回桌面）時，把桌面上原本的回收筒顯示回來。"""
+        if self.cfg.get("recycle_bin_in_fence") and not self.recycle_bin_fence():
+            self.cfg["recycle_bin_in_fence"] = False
+            try:
+                set_desktop_recycle_bin_visible(True)
+            except OSError:
+                pass
+            self.save_soon()
+
     def delete_item(self, fence, path):
         if not self.mb.askyesno(APP, "把「%s」送到資源回收筒？" % os.path.basename(path)):
             return
@@ -1297,8 +1485,9 @@ class App:
         path = os.path.normpath(path)
         self.add_fence(os.path.basename(path) or path, "portal", path)
 
-    def rename_fence(self, fence):
-        name = self.ask_name("柵欄的新名稱：", fence.name)
+    def rename_fence(self, fence, name=None):
+        if name is None:
+            name = self.ask_name("柵欄的新名稱：", fence.name)
         if not name or name == fence.name:
             return
         if not fence.is_portal:
@@ -1434,10 +1623,19 @@ class App:
                     continue
                 if fence:
                     plan.append((e.path, fence))
-        if not plan:
+        rb_target = None
+        if IS_WIN and not self.recycle_bin_fence():
+            name = next((r["fence"] for r in self.cfg["rules"]
+                         if ".lnk" in [e.lower() for e in r.get("ext", [])]), None)
+            if name:
+                rb_target = self.find_fence(name) or self.add_fence(name)
+        if not plan and not rb_target:
             self.mb.showinfo(APP, "桌面上已經沒有要整理的圖示了 👍")
             return
-        self.run_plan(plan)
+        if plan:
+            self.run_plan(plan)
+        if rb_target:
+            self.put_recycle_bin(rb_target, quiet=True)
 
     def run_plan(self, plan):
         pairs, reserved = [], set()
@@ -1544,6 +1742,20 @@ class App:
                 print("執行失敗：", e)
         self.root.after(50, self.pump)
 
+    def set_opacity(self, v):
+        v = max(0.3, min(1.0, float(v)))
+        self.cfg["opacity"] = v
+        for f in self.fences:
+            try:
+                f.win.attributes("-alpha", v)
+            except Exception:
+                pass
+        if self.settings_win is not None and self.settings_win.winfo_exists():
+            var = getattr(self, "_op_var", None)
+            if var is not None and var.get() != int(round(v * 100)):
+                var.set(int(round(v * 100)))
+        self.save_soon()
+
     # ── 設定視窗 ──
     def open_settings(self):
         tk = self.tk
@@ -1585,16 +1797,10 @@ class App:
         row.pack(fill="x")
         tk.Label(row, text="柵欄不透明度", font=self.f_item).pack(side="left")
         op = tk.IntVar(master=w, value=int(round(self.cfg["opacity"] * 100)))
+        self._op_var = op
 
         def on_op(_=None):
-            v = max(30, min(100, op.get())) / 100.0
-            self.cfg["opacity"] = v
-            for f in self.fences:
-                try:
-                    f.win.attributes("-alpha", v)
-                except Exception:
-                    pass
-            self.save_soon()
+            self.set_opacity(op.get() / 100.0)
         tk.Scale(row, from_=30, to=100, orient="horizontal", variable=op, command=on_op,
                  length=int(220 * S), font=self.f_small, showvalue=True).pack(side="left",
                                                                              padx=int(8 * S))
