@@ -42,9 +42,8 @@ TERM_BG = "#0c0c0c"
 TERM_TITLE_BG = "#141414"
 TERM_FG = "#cccccc"
 TERM_DIM = "#767676"
-PALETTE = [("終端綠", "#16c60c"), ("青", "#61d6d6"), ("藍", "#3b78ff"), ("黃", "#f9f1a5"),
-           ("紫", "#b4009e"), ("紅", "#e74856"), ("白", "#f2f2f2")]
-OLD_PALETTE = ["#1f2128", "#1c2a44", "#1e382c", "#3d1e29", "#2d2344", "#382c21", "#2f3540"]
+PALETTE = [("灰", "#8a8a8a"), ("淺灰", "#b4b4b4"), ("白", "#e6e6e6"), ("深灰", "#5c5c5c")]
+THEME_VERSION = 2          # 設定檔版本：升級時把舊配色換成現在的灰階
 
 DEFAULT_RULES = [
     {"fence": "捷徑", "ext": [".lnk", ".url"]},
@@ -63,8 +62,9 @@ DEFAULT_RULES = [
 
 DEFAULTS = {
     "storage_root": os.path.join(os.path.expanduser("~"), "DeskFences"),
-    "opacity": 0.93,
-    "corner_radius": 5,    # 柵欄圓角（像素，乘上縮放）；0 = 直角
+    "opacity": 0.70,
+    "corner_radius": 5,
+    "dblclick_hide": True, # 在桌面空白處雙擊 → 隱藏／顯示所有柵欄與桌面圖示    # 柵欄圓角（像素，乘上縮放）；0 = 直角
     "icon_size": 48,
     "scale": 0,            # 0 = 依 DPI 自動
     "snap": 12,            # 吸附距離（像素，乘上縮放）
@@ -205,7 +205,23 @@ def set_desktop_recycle_bin_visible(visible):
     for sub in ("NewStartPanel", "ClassicStartMenu"):
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, base + "\\" + sub) as k:
             winreg.SetValueEx(k, RECYCLE_CLSID, 0, winreg.REG_DWORD, 0 if visible else 1)
-    shell32.SHChangeNotify(0x08000000, 0, None, None)       # SHCNE_ASSOCCHANGED：讓桌面重新整理
+    shell32.SHChangeNotify(0x08000000, 0x1000, None, None)  # SHCNE_ASSOCCHANGED + FLUSH
+    _, dv = desktop_host()
+    if dv:
+        user32.SendMessageW(dv, 0x0111, 41504, 0)           # 桌面「重新整理」
+
+
+def desktop_item_count():
+    lv = desktop_listview()
+    return user32.SendMessageW(lv, 0x1004, 0, 0) if lv else None   # LVM_GETITEMCOUNT
+
+
+def restart_explorer():
+    """重新啟動檔案總管（桌面、工作列）。柵欄與系統匣圖示會自己接回去。"""
+    subprocess.run(["taskkill", "/f", "/im", "explorer.exe"], creationflags=0x08000000)
+    time.sleep(0.8)
+    win = os.environ.get("SystemRoot", r"C:\Windows")
+    subprocess.Popen([os.path.join(win, "explorer.exe")])
 
 
 def public_desktop_folder():
@@ -455,6 +471,80 @@ def toggle_desktop_icons():
     _, dv = desktop_host()
     if dv:
         user32.SendMessageW(dv, 0x0111, 0x7402, 0)  # WM_COMMAND「顯示桌面圖示」
+
+
+def desktop_listview():
+    _, dv = desktop_host()
+    return user32.FindWindowExW(dv, None, "SysListView32", None) if dv else None
+
+
+def desktop_icons_visible():
+    lv = desktop_listview()
+    return bool(lv and user32.IsWindowVisible(lv))
+
+
+class DesktopDoubleClick:
+    """在自己的執行緒裝低階滑鼠掛鉤，偵測「在桌面空白處雙擊」。
+    回呼裡只做 ctypes 判斷，結果用 app.later 丟回 tk 主執行緒（不能直接碰 tkinter）。"""
+
+    def __init__(self, on_double):
+        self.on_double = on_double
+        self.thread_id = None
+        self.last = (0, 0, 0)                          # (time, x, y)
+        if IS_WIN:
+            import threading
+            threading.Thread(target=self._run, daemon=True).start()
+
+    @staticmethod
+    def _is_desktop(hwnd):
+        if not hwnd:
+            return False
+        buf = ctypes.create_unicode_buffer(64)
+        user32.GetClassNameW(hwnd, buf, 64)
+        if buf.value not in ("SysListView32", "SHELLDLL_DefView", "Progman", "WorkerW"):
+            return False
+        root = user32.GetAncestor(hwnd, 2)             # GA_ROOT
+        user32.GetClassNameW(root, buf, 64)
+        return buf.value in ("Progman", "WorkerW")
+
+    def _run(self):
+        class MSLL(ctypes.Structure):
+            _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long), ("data", wintypes.DWORD),
+                        ("flags", wintypes.DWORD), ("time", wintypes.DWORD), ("extra", ctypes.c_size_t)]
+        HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, ctypes.c_size_t, ctypes.c_ssize_t)
+        _sig(user32.SetWindowsHookExW, H, ctypes.c_int, HOOKPROC, H, wintypes.DWORD)
+        _sig(user32.CallNextHookEx, LRESULT, H, ctypes.c_int, ctypes.c_size_t, ctypes.c_ssize_t)
+        _sig(user32.WindowFromPoint, H, wintypes.POINT)
+        _sig(user32.GetAncestor, H, H, wintypes.UINT)
+        _sig(user32.GetMessageW, wintypes.BOOL, ctypes.c_void_p, H, wintypes.UINT, wintypes.UINT)
+        dbl_ms = user32.GetDoubleClickTime()
+        dx, dy = user32.GetSystemMetrics(36), user32.GetSystemMetrics(37)
+
+        def proc(code, wp, lp):
+            try:
+                if code == 0 and wp == 0x0201:                       # WM_LBUTTONDOWN
+                    m = MSLL.from_address(lp)
+                    if self._is_desktop(user32.WindowFromPoint(wintypes.POINT(m.x, m.y))):
+                        t0, x0, y0 = self.last
+                        if m.time - t0 <= dbl_ms and abs(m.x - x0) <= dx and abs(m.y - y0) <= dy:
+                            self.last = (0, 0, 0)
+                            self.on_double()
+                        else:
+                            self.last = (m.time, m.x, m.y)
+                    else:
+                        self.last = (0, 0, 0)
+            except Exception:
+                pass
+            return user32.CallNextHookEx(None, code, wp, lp)
+
+        self._proc = HOOKPROC(proc)                                  # 要留參考
+        self.thread_id = kernel32.GetCurrentThreadId()
+        if not user32.SetWindowsHookExW(14, self._proc, kernel32.GetModuleHandleW(None), 0):
+            print("滑鼠掛鉤安裝失敗")
+            return
+        msg = wintypes.MSG()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            pass
 
 
 def work_area():
@@ -750,18 +840,16 @@ class Fence:
         return self.wrap_cache[k]
 
     def draw_header(self, w, h):
-        """終端機風格的標題列：> 名稱 ……… 數量，底下一條強調色細線。"""
+        """標題列：▾ 名稱（▾ 展開中、▸ 已收合，點一下切換），底下一條細線。"""
         app, c, S = self.app, self.canvas, self.app.S
         c.create_rectangle(0, 0, w, self.TH, fill=TERM_TITLE_BG, outline="")
         x = 10 * S
-        if self.d.get("rolled"):
-            c.create_text(x, self.TH / 2, text="▸", anchor="w", font=app.fm_small, fill=TERM_DIM)
-            x += app.fm_small.measure("▸ ")
-        prompt = "⤴" if self.is_portal else ">"
-        c.create_text(x, self.TH / 2, text=prompt, anchor="w", font=app.fm_title, fill=self.accent)
-        x += app.fm_title.measure(prompt + " ")
-        count = str(len(self.items))
-        right = w - 10 * S - app.fm_small.measure(count) - 8 * S
+        arrow = "▸" if self.d.get("rolled") else "▾"
+        c.create_text(x, self.TH / 2, text=arrow, anchor="w", font=app.fm_small, fill=TERM_DIM)
+        aw = app.fm_small.measure(arrow)
+        self._arrow_span = (0, x + aw + 6 * S)
+        x += aw + 8 * S
+        right = w - 10 * S
         name = self.name
         while name and app.fm_title.measure(name) > right - x:
             name = name[:-1]
@@ -769,9 +857,7 @@ class Fence:
             name = name[:-1] + "…"
         c.create_text(x, self.TH / 2, text=name, anchor="w", font=app.fm_title, fill=TERM_FG)
         self._name_span = (x, x + app.fm_title.measure(name), right)
-        c.create_text(w - 10 * S, self.TH / 2, text=count, anchor="e", font=app.fm_small,
-                      fill=TERM_DIM)
-        c.create_line(0, self.TH - 1, w, self.TH - 1, fill=lerp_color(TERM_BG, self.accent, 0.55))
+        c.create_line(0, self.TH - 1, w, self.TH - 1, fill=lerp_color(TERM_BG, self.accent, 0.45))
 
     def redraw(self):
         app, c, S = self.app, self.canvas, self.app.S
@@ -900,7 +986,9 @@ class Fence:
             self.ghost = None
         if p and p["reg"] == "item" and p["dragging"]:
             self.app.drop_internal(p["it"], self, e.x_root, e.y_root)
-        if p and p["reg"] in ("title", "grip"):
+        if p and p["reg"] == "title" and abs(e.x_root - p["x"]) < 4 and abs(e.y_root - p["y"]) < 4                 and e.x <= getattr(self, "_arrow_span", (0, 0))[1]:
+            self.toggle_roll()                                    # 點小箭頭：收合／展開
+        elif p and p["reg"] in ("title", "grip"):
             self.app.save_soon()
         place_above_desktop(self.hwnd, self.app.fence_hwnds())
 
@@ -913,7 +1001,9 @@ class Fence:
         reg, it = self.region(e.x, e.y)
         if reg == "title":
             x1, x2, _ = getattr(self, "_name_span", (0, 0, 0))
-            if x1 - 4 * self.app.S <= e.x <= x2 + 4 * self.app.S:
+            if e.x <= getattr(self, "_arrow_span", (0, 0))[1]:
+                pass                                              # 箭頭已經在單擊時處理
+            elif x1 - 4 * self.app.S <= e.x <= x2 + 4 * self.app.S:
                 self.start_rename()
             else:
                 self.toggle_roll()
@@ -1222,10 +1312,13 @@ class App:
         self.fm_item = tkfont.Font(root=root, family=mono, size=-int(13 * S))
         self.fm_small = tkfont.Font(root=root, family=mono, size=-int(12 * S))
         self.line_h = self.fm_item.metrics("linespace")
-        # 舊版的深色底色 → 換成終端機強調色
-        for i, d in enumerate(self.cfg["fences"]):
-            if d.get("color") in OLD_PALETTE or not d.get("color"):
-                d["color"] = PALETTE[i % len(PALETTE)][1]
+        # 舊版配色（彩色底／彩色強調色）→ 灰階，透明度 70%
+        if self.cfg.get("theme_version", 0) < THEME_VERSION:
+            for d in self.cfg["fences"]:
+                d["color"] = PALETTE[0][1]
+            self.cfg["opacity"] = DEFAULTS["opacity"]
+            self.cfg["theme_version"] = THEME_VERSION
+            self._migrated = True
         self.icon_px = int(self.cfg["icon_size"] * S)
         self.icons = IconCache(tk, self.icon_px)
 
@@ -1241,7 +1334,12 @@ class App:
         root.after(50, self.pump)
         self.tray = Tray(self)
         self.fix_autostart_path()
+        self.all_hidden = False
+        self._we_hid_icons = False
+        self.dbl = DesktopDoubleClick(lambda: self.later(self.on_desktop_double))
         self._save_job = None
+        if getattr(self, "_migrated", False):
+            self.save_soon()
         root.after(1500, self.poll)
         root.after(800, self.keep_on_desktop)
 
@@ -1267,7 +1365,7 @@ class App:
         col, row = index % cols, index // cols
         d = {"id": uuid.uuid4().hex[:8], "name": name, "type": ftype,
              "x": l + 24 + col * (w + 20), "y": t + 24 + row * (h + 20), "w": w, "h": h,
-             "color": PALETTE[index % len(PALETTE)][1], "sort": "name"}
+             "color": PALETTE[0][1], "sort": "name"}
         if path:
             d["path"] = path
         return d
@@ -1297,7 +1395,7 @@ class App:
 
     def keep_on_desktop(self):
         """Win+D、點桌面之後，確保柵欄還在、而且在桌面上面。"""
-        if IS_WIN:
+        if IS_WIN and not self.all_hidden:
             desk = foreground_is_desktop()
             for f in self.fences:
                 if not f.hwnd:
@@ -1435,20 +1533,33 @@ class App:
             return
         try:
             make_recycle_shortcut(fence.folder)
+            before = desktop_item_count()
             set_desktop_recycle_bin_visible(False)
             self.cfg["recycle_bin_in_fence"] = True
             self.save_soon()
+            self.root.after(1200, lambda: self.ensure_desktop_updated(before, -1))
         except (OSError, subprocess.SubprocessError) as e:
             if not quiet:
                 self.mb.showwarning(APP, "沒辦法放進柵欄：%s" % e)
         fence.refresh(force=True)
+
+    def ensure_desktop_updated(self, before, delta):
+        """有些 Windows 版本改了桌面圖示設定後，要重新啟動檔案總管才會生效。"""
+        if before is None or desktop_item_count() != before:
+            return
+        if self.mb.askyesno(APP, "桌面上的資源回收筒要重新啟動「檔案總管」才會%s。\n\n"
+                                 "要現在重新啟動嗎？（工作列會閃一下，開著的資料夾視窗會關掉）"
+                            % ("消失" if delta < 0 else "出現")):
+            restart_explorer()
 
     def check_recycle_bin(self):
         """回收筒捷徑被拿掉（刪除、放回桌面）時，把桌面上原本的回收筒顯示回來。"""
         if self.cfg.get("recycle_bin_in_fence") and not self.recycle_bin_fence():
             self.cfg["recycle_bin_in_fence"] = False
             try:
+                before = desktop_item_count()
                 set_desktop_recycle_bin_visible(True)
+                self.root.after(1200, lambda: self.ensure_desktop_updated(before, +1))
             except OSError:
                 pass
             self.save_soon()
@@ -1791,6 +1902,13 @@ class App:
             auto.set(self.autostart_enabled())                       # 寫入失敗就跳回原狀
         tk.Checkbutton(body, text="開機時自動啟動 DeskFence", variable=auto, command=on_auto,
                        font=self.f_item, anchor="w").pack(fill="x")
+        dbl = tk.BooleanVar(master=w, value=self.cfg.get("dblclick_hide", True))
+
+        def on_dbl():
+            self.cfg["dblclick_hide"] = dbl.get()
+            self.save_soon()
+        tk.Checkbutton(body, text="在桌面空白處點兩下：隱藏／顯示所有圖示", variable=dbl,
+                       command=on_dbl, font=self.f_item, anchor="w").pack(fill="x")
 
         section("外觀")
         row = tk.Frame(body)
@@ -1836,7 +1954,35 @@ class App:
         w.geometry("+%d+%d" % (max(l, x), max(t, y)))
         w.focus_force()
 
+    def on_desktop_double(self):
+        if not self.cfg.get("dblclick_hide", True):
+            return
+        lv = desktop_listview()
+        if lv and user32.IsWindowVisible(lv) and user32.SendMessageW(lv, 0x1032, 0, 0):
+            return                                   # LVM_GETSELECTEDCOUNT：雙擊的是桌面圖示，不處理
+        self.set_all_hidden(not self.all_hidden)
+
+    def set_all_hidden(self, hide):
+        if hide == self.all_hidden:
+            return
+        self.all_hidden = hide
+        if hide:
+            for f in self.fences:
+                f.win.withdraw()
+            if desktop_icons_visible():
+                toggle_desktop_icons()
+                self._we_hid_icons = True
+        else:
+            if self._we_hid_icons and not desktop_icons_visible():
+                toggle_desktop_icons()
+            self._we_hid_icons = False
+            for f in self.fences:
+                f.win.deiconify()
+                make_toolwindow(f.hwnd)
+                place_above_desktop(f.hwnd, self.fence_hwnds())
+
     def show_all(self):
+        self.set_all_hidden(False)
         for f in self.fences:
             if IS_WIN and f.hwnd:
                 user32.ShowWindow(f.hwnd, 4)                         # SW_SHOWNOACTIVATE
@@ -1855,6 +2001,7 @@ class App:
         self.root.destroy()
 
     def quit(self):
+        self.set_all_hidden(False)
         self.save_now()
         self.tray.remove()
         self.root.destroy()
@@ -1864,6 +2011,8 @@ class App:
             self.root.mainloop()
         finally:
             self.tray.remove()
+            if self._we_hid_icons and not desktop_icons_visible():
+                toggle_desktop_icons()               # 不管怎麼結束，都把桌面圖示還回來
 
 
 def main():
