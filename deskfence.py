@@ -829,6 +829,156 @@ class Fence:
             m.grab_release()
 
 
+# ───────────────────────── 系統匣（Tray） ─────────────────────────
+
+if IS_WIN:
+    class NOTIFYICONDATAW(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("hWnd", H), ("uID", wintypes.UINT),
+                    ("uFlags", wintypes.UINT), ("uCallbackMessage", wintypes.UINT),
+                    ("hIcon", H), ("szTip", wintypes.WCHAR * 128), ("dwState", wintypes.DWORD),
+                    ("dwStateMask", wintypes.DWORD), ("szInfo", wintypes.WCHAR * 256),
+                    ("uVersion", wintypes.UINT), ("szInfoTitle", wintypes.WCHAR * 64),
+                    ("dwInfoFlags", wintypes.DWORD), ("guidItem", GUID), ("hBalloonIcon", H)]
+
+    class WNDCLASSW(ctypes.Structure):
+        _fields_ = [("style", wintypes.UINT), ("lpfnWndProc", WNDPROC),
+                    ("cbClsExtra", ctypes.c_int), ("cbWndExtra", ctypes.c_int),
+                    ("hInstance", H), ("hIcon", H), ("hCursor", H), ("hbrBackground", H),
+                    ("lpszMenuName", wintypes.LPCWSTR), ("lpszClassName", wintypes.LPCWSTR)]
+
+    _sig(shell32.Shell_NotifyIconW, wintypes.BOOL, wintypes.DWORD, ctypes.c_void_p)
+    _sig(shell32.ExtractIconExW, wintypes.UINT, wintypes.LPCWSTR, ctypes.c_int,
+         ctypes.POINTER(H), ctypes.POINTER(H), wintypes.UINT)
+    _sig(user32.RegisterClassW, wintypes.WORD, ctypes.c_void_p)
+    _sig(user32.CreateWindowExW, H, wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR,
+         wintypes.DWORD, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, H, H, H,
+         ctypes.c_void_p)
+    _sig(user32.DestroyWindow, wintypes.BOOL, H)
+    _sig(user32.DefWindowProcW, LRESULT, H, wintypes.UINT, ctypes.c_size_t, ctypes.c_ssize_t)
+    _sig(user32.RegisterWindowMessageW, wintypes.UINT, wintypes.LPCWSTR)
+    _sig(user32.LoadIconW, H, H, ctypes.c_void_p)
+    _sig(user32.LoadImageW, H, H, wintypes.LPCWSTR, wintypes.UINT, ctypes.c_int, ctypes.c_int,
+         wintypes.UINT)
+    _sig(user32.SetForegroundWindow, wintypes.BOOL, H)
+    _sig(user32.GetCursorPos, wintypes.BOOL, ctypes.c_void_p)
+    _sig(kernel32.GetModuleHandleW, H, wintypes.LPCWSTR)
+
+
+def resource_path(name):
+    base = getattr(sys, "_MEIPASS", None) or os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(base, name)
+
+
+class Tray:
+    """右下角通知區域的圖示：右鍵選單、雙擊顯示柵欄。純 ctypes，不需要額外套件。"""
+    WM_TRAY = 0x8000 + 1                       # WM_APP + 1
+    NIM_ADD, NIM_DELETE = 0, 2
+    NIF_MESSAGE, NIF_ICON, NIF_TIP = 1, 2, 4
+
+    def __init__(self, app):
+        self.app = app
+        self.hwnd = None
+        if not IS_WIN:
+            return
+        try:
+            self._create()
+        except Exception as e:
+            print("系統匣初始化失敗：", e)
+            self.hwnd = None
+
+    def _load_icon(self):
+        ico = resource_path("deskfence.ico")
+        if os.path.exists(ico):
+            h = user32.LoadImageW(None, ico, 1, 0, 0, 0x10 | 0x40)   # IMAGE_ICON, LOADFROMFILE|DEFAULTSIZE
+            if h:
+                return h
+        if getattr(sys, "frozen", False):
+            small = H()
+            if shell32.ExtractIconExW(sys.executable, 0, None, ctypes.byref(small), 1) and small:
+                return small
+        return user32.LoadIconW(None, ctypes.c_void_p(32512))       # IDI_APPLICATION
+
+    def _create(self):
+        self.taskbar_created = user32.RegisterWindowMessageW("TaskbarCreated")
+
+        def proc(hwnd, msg, wp, lp):
+            if msg == self.WM_TRAY:
+                ev = lp & 0xFFFF
+                if ev == 0x0205:                                     # WM_RBUTTONUP
+                    self.app.root.after(0, self.show_menu)
+                elif ev == 0x0203:                                   # WM_LBUTTONDBLCLK
+                    self.app.root.after(0, self.app.show_all)
+                return 0
+            if msg and msg == self.taskbar_created:                  # explorer 重開，要重新加圖示
+                self.app.root.after(0, self.add)
+                return 0
+            return user32.DefWindowProcW(hwnd, msg, wp, lp)
+
+        self._proc = WNDPROC(proc)                                   # 要留參考，不然會被回收
+        hinst = kernel32.GetModuleHandleW(None)
+        wc = WNDCLASSW()
+        wc.lpfnWndProc = self._proc
+        wc.hInstance = hinst
+        wc.lpszClassName = "DeskFenceTray"
+        user32.RegisterClassW(ctypes.byref(wc))
+        # 一般的隱藏視窗（不是 message-only），才收得到 TaskbarCreated 廣播
+        self.hwnd = user32.CreateWindowExW(0, "DeskFenceTray", APP, 0, 0, 0, 0, 0,
+                                           None, None, hinst, None)
+        if not self.hwnd:
+            raise OSError("CreateWindowEx 失敗")
+        self.hicon = self._load_icon()
+        self.add()
+
+    def _nid(self):
+        nid = NOTIFYICONDATAW()
+        nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
+        nid.hWnd = self.hwnd
+        nid.uID = 1
+        nid.uFlags = self.NIF_MESSAGE | self.NIF_ICON | self.NIF_TIP
+        nid.uCallbackMessage = self.WM_TRAY
+        nid.hIcon = self.hicon
+        nid.szTip = "DeskFence 桌面柵欄"
+        return nid
+
+    def add(self):
+        if self.hwnd:
+            shell32.Shell_NotifyIconW(self.NIM_ADD, ctypes.byref(self._nid()))
+
+    def remove(self):
+        if self.hwnd:
+            shell32.Shell_NotifyIconW(self.NIM_DELETE, ctypes.byref(self._nid()))
+            user32.DestroyWindow(self.hwnd)
+            self.hwnd = None
+
+    def show_menu(self):
+        app, tk = self.app, self.app.tk
+        m = tk.Menu(app.root, tearoff=0)
+        m.add_command(label="顯示所有柵欄", command=app.show_all)
+        m.add_command(label="新增柵欄…", command=app.new_fence)
+        m.add_command(label="新增資料夾入口（Portal）…", command=app.new_portal)
+        m.add_separator()
+        m.add_command(label="一鍵整理桌面…", command=app.organize)
+        m.add_command(label="復原上次整理", command=app.undo_last,
+                      state="normal" if app.history else "disabled")
+        m.add_command(label="隱藏／顯示桌面圖示", command=toggle_desktop_icons)
+        m.add_separator()
+        self._auto = tk.BooleanVar(master=app.root, value=app.autostart_enabled())
+        m.add_checkbutton(label="開機自動啟動", variable=self._auto,
+                          command=lambda: app.set_autostart(self._auto.get()))
+        m.add_command(label="編輯設定檔（分類規則）", command=app.edit_config)
+        m.add_command(label="開啟柵欄存放資料夾",
+                      command=lambda: app.open_path(app.cfg["storage_root"]))
+        m.add_separator()
+        m.add_command(label="結束 DeskFence", command=app.quit)
+        pt = wintypes.POINT()
+        user32.GetCursorPos(ctypes.byref(pt))
+        user32.SetForegroundWindow(self.hwnd)   # 不然點選單外面時選單不會消失
+        try:
+            m.tk_popup(pt.x, pt.y)
+        finally:
+            m.grab_release()
+
+
 # ───────────────────────── 主程式 ─────────────────────────
 
 class App:
@@ -866,6 +1016,8 @@ class App:
             self.fences.append(Fence(self, d))
 
         root.bind_all("<MouseWheel>", self.on_wheel)
+        self.tray = Tray(self)
+        self.fix_autostart_path()
         self._save_job = None
         root.after(1500, self.poll)
         root.after(800, self.keep_on_desktop)
@@ -1249,17 +1401,46 @@ class App:
         except OSError:
             return False
 
-    def toggle_autostart(self):
+    RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+    def set_autostart(self, on):
         if not IS_WIN:
             return
         import winreg
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
-                            r"Software\Microsoft\Windows\CurrentVersion\Run", 0,
-                            winreg.KEY_SET_VALUE) as k:
-            if self.autostart_enabled():
-                winreg.DeleteValue(k, APP)
-            else:
-                winreg.SetValueEx(k, APP, 0, winreg.REG_SZ, self.startup_command())
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, self.RUN_KEY, 0,
+                                winreg.KEY_SET_VALUE) as k:
+                if on:
+                    winreg.SetValueEx(k, APP, 0, winreg.REG_SZ, self.startup_command())
+                elif self.autostart_enabled():
+                    winreg.DeleteValue(k, APP)
+        except OSError as e:
+            self.mb.showwarning(APP, "設定開機自動啟動失敗：%s" % e)
+
+    def toggle_autostart(self):
+        self.set_autostart(not self.autostart_enabled())
+
+    def fix_autostart_path(self):
+        """exe 被搬到別的地方後，開機啟動的路徑跟著更新。"""
+        if not IS_WIN or not self.autostart_enabled():
+            return
+        import winreg
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, self.RUN_KEY) as k:
+                cur = winreg.QueryValueEx(k, APP)[0]
+            if cur != self.startup_command():
+                self.set_autostart(True)
+        except OSError:
+            pass
+
+    def show_all(self):
+        for f in self.fences:
+            if IS_WIN and f.hwnd:
+                user32.ShowWindow(f.hwnd, 4)                         # SW_SHOWNOACTIVATE
+            try:
+                f.win.lift()
+            except Exception:
+                pass
 
     def edit_config(self):
         if not self.mb.askyesno(APP, "會用記事本打開 config.json，DeskFence 先結束。\n"
@@ -1267,14 +1448,19 @@ class App:
             return
         self.save_now()
         subprocess.Popen(["notepad", CONFIG_PATH])
+        self.tray.remove()
         self.root.destroy()
 
     def quit(self):
         self.save_now()
+        self.tray.remove()
         self.root.destroy()
 
     def run(self):
-        self.root.mainloop()
+        try:
+            self.root.mainloop()
+        finally:
+            self.tray.remove()
 
 
 def main():
