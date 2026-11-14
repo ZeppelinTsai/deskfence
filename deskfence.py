@@ -662,7 +662,8 @@ class Fence:
         self.sig = None
         self.scroll = 0
         self.hover = None
-        self.selected = None
+        self.selected = set()        # 選取中的路徑（可以 Ctrl／Shift 複選）
+        self.anchor = None           # Shift 範圍選取的起點
         self.hits = []
         self.press = None
         self.ghost = None
@@ -811,8 +812,9 @@ class Fence:
             self.sig = sig
             self.items = items
             names = {i["path"] for i in items}
-            if self.selected not in names:
-                self.selected = None
+            self.selected &= names
+            if self.anchor not in names:
+                self.anchor = None
             self.redraw()
 
     # ── 繪圖 ──
@@ -881,7 +883,7 @@ class Fence:
                           fill=TERM_DIM, justify="center")
         cw, ch, cols, x0, pad = self.layout()
         ic = app.icon_px
-        sel_col = lerp_color(bg, self.accent, 0.18)
+        sel_col = lerp_color(bg, self.accent, 0.32)
         hov_col = lerp_color(bg, "#ffffff", 0.09)
         for idx, it in enumerate(self.items):
             r, col = divmod(idx, cols)
@@ -890,11 +892,12 @@ class Fence:
             if y + ch < self.TH or y > h:
                 continue
             self.hits.append(((x, y, x + cw, y + ch), it))
-            if it["path"] == self.selected or it["path"] == self.hover:
+            is_sel = it["path"] in self.selected
+            if is_sel or it["path"] == self.hover:
                 c.create_rectangle(x + 3 * S, y + 2 * S, x + cw - 3 * S, y + ch - 2 * S,
-                                   fill=sel_col if it["path"] == self.selected else hov_col,
-                                   outline="")
-            img = app.icons.get(it["path"], it["is_dir"], sel_col if it["path"] == self.selected
+                                   fill=sel_col if is_sel else hov_col,
+                                   outline=lerp_color(bg, self.accent, 0.75) if is_sel else "")
+            img = app.icons.get(it["path"], it["is_dir"], sel_col if is_sel
                                 else (hov_col if it["path"] == self.hover else bg))
             cx = x + cw / 2
             if img is not None:
@@ -951,12 +954,40 @@ class Fence:
         self.press = {"reg": reg, "it": it, "x": e.x_root, "y": e.y_root,
                       "wx": self.d["x"], "wy": self.d["y"], "w": self.d["w"], "h": self.d["h"],
                       "dragging": False}
+        ctrl, shift = bool(e.state & 0x4), bool(e.state & 0x1)
         if reg == "item":
-            self.selected = it["path"]
+            path = it["path"]
+            if shift and self.anchor:
+                rng = self.range_paths(self.anchor, path)
+                self.selected = (self.selected | rng) if ctrl else rng
+            elif ctrl:
+                self.selected ^= {path}                     # 切換這一個
+                self.anchor = path
+            elif path in self.selected and len(self.selected) > 1:
+                self.press["collapse_to"] = path            # 可能要拖整組；放開時沒拖才只留這個
+            else:
+                self.selected = {path}
+                self.anchor = path
             self.redraw()
-        elif reg == "empty" and self.selected:
-            self.selected = None
+        elif reg == "empty" and self.selected and not ctrl:
+            self.selected = set()
+            self.anchor = None
             self.redraw()
+
+    def range_paths(self, a, b):
+        order = [i["path"] for i in self.items]
+        if a not in order or b not in order:
+            return {b}
+        i, j = sorted((order.index(a), order.index(b)))
+        return set(order[i:j + 1])
+
+    def selected_paths(self):
+        """依畫面順序回傳選取的路徑。"""
+        return [i["path"] for i in self.items if i["path"] in self.selected]
+
+    def select_all(self):
+        self.selected = {i["path"] for i in self.items}
+        self.redraw()
 
     def on_drag(self, e):
         p = self.press
@@ -975,7 +1006,8 @@ class Fence:
         elif p["reg"] == "item":
             if not p["dragging"] and abs(dx) + abs(dy) > 6 * S:
                 p["dragging"] = True
-                self.ghost = self.app.make_ghost(p["it"], self.bg)
+                n = len(self.selected) if p["it"]["path"] in self.selected else 1
+                self.ghost = self.app.make_ghost(p["it"], self.bg, n)
             if self.ghost:
                 self.ghost.geometry("+%d+%d" % (e.x_root + 12, e.y_root + 8))
 
@@ -985,8 +1017,14 @@ class Fence:
             self.ghost.destroy()
             self.ghost = None
         if p and p["reg"] == "item" and p["dragging"]:
-            self.app.drop_internal(p["it"], self, e.x_root, e.y_root)
-        if p and p["reg"] == "title" and abs(e.x_root - p["x"]) < 4 and abs(e.y_root - p["y"]) < 4                 and e.x <= getattr(self, "_arrow_span", (0, 0))[1]:
+            paths = self.selected_paths() if p["it"]["path"] in self.selected else [p["it"]["path"]]
+            self.app.drop_internal(paths, self, e.x_root, e.y_root)
+        elif p and p.get("collapse_to"):
+            self.selected = {p["collapse_to"]}             # 點一下（沒拖）→ 只選這一個
+            self.anchor = p["collapse_to"]
+            self.redraw()
+        if p and p["reg"] == "title" and abs(e.x_root - p["x"]) < 4 and abs(e.y_root - p["y"]) < 4 \
+                and e.x <= getattr(self, "_arrow_span", (0, 0))[1]:
             self.toggle_roll()                                    # 點小箭頭：收合／展開
         elif p and p["reg"] in ("title", "grip"):
             self.app.save_soon()
@@ -1062,22 +1100,35 @@ class Fence:
         app, tk = self.app, self.app.tk
         m = tk.Menu(self.win, tearoff=0)
         if reg == "item":
-            self.selected = it["path"]
-            self.redraw()
-            path = it["path"]
-            m.add_command(label="開啟", command=lambda: app.open_path(path))
-            m.add_command(label="開啟檔案位置", command=lambda: app.reveal(path))
+            if it["path"] not in self.selected:
+                self.selected = {it["path"]}
+                self.anchor = it["path"]
+                self.redraw()
+            paths = self.selected_paths()
+            path = paths[0] if len(paths) == 1 else it["path"]
+            n = len(paths)
+            many = "（%d 個）" % n if n > 1 else ""
+            m.add_command(label="開啟" + many, command=lambda: [app.open_path(q) for q in paths],
+                          state="normal" if n <= 15 else "disabled")
+            if n == 1:
+                m.add_command(label="開啟檔案位置", command=lambda: app.reveal(path))
             m.add_separator()
-            m.add_command(label="放回桌面", command=lambda: app.move_paths([path], None))
+            m.add_command(label="放回桌面" + many, command=lambda: app.move_paths(paths, None))
             sub = tk.Menu(m, tearoff=0)
             for f in app.fences:
                 if f is not self:
-                    sub.add_command(label=f.name, command=lambda f=f: app.move_paths([path], f))
-            m.add_cascade(label="移到柵欄", menu=sub,
+                    sub.add_command(label=f.name, command=lambda f=f: app.move_paths(paths, f))
+            m.add_cascade(label="移到柵欄" + many, menu=sub,
                           state="normal" if len(app.fences) > 1 else "disabled")
-            m.add_command(label="重新命名…", command=lambda: app.rename_item(self, path))
-            m.add_command(label="刪除（送資源回收筒）", command=lambda: app.delete_item(self, path))
+            if n == 1:
+                m.add_command(label="重新命名…", command=lambda: app.rename_item(self, path))
+            m.add_command(label="刪除（送資源回收筒）" + many,
+                          command=lambda: app.delete_items(self, paths))
+            m.add_separator()
+            m.add_command(label="全選", command=self.select_all)
         else:
+            if self.items and not self.d.get("rolled"):
+                m.add_command(label="全選", command=self.select_all)
             m.add_command(label="收合" if not self.d.get("rolled") else "展開",
                           command=self.toggle_roll)
             m.add_command(label="重新命名柵欄（或雙擊名稱）", command=self.start_rename)
@@ -1468,7 +1519,7 @@ class App:
         if errors:
             self.mb.showwarning(APP, "有些項目沒有移動：\n\n" + "\n".join(errors[:15]))
 
-    def drop_internal(self, item, source, x, y):
+    def drop_internal(self, paths, source, x, y):
         target = None
         for f in self.fences:
             fx, fy = f.win.winfo_rootx(), f.win.winfo_rooty()
@@ -1477,15 +1528,16 @@ class App:
                 break
         if target is source:
             return
-        self.move_paths([item["path"]], target)
+        self.move_paths(paths, target)
 
-    def make_ghost(self, item, bg):
+    def make_ghost(self, item, bg, count=1):
         g = self.tk.Toplevel(self.root)
         g.overrideredirect(True)
         g.attributes("-topmost", True)
         g.attributes("-alpha", 0.85)
-        lbl = self.tk.Label(g, text="  " + display_name(item["name"]) + "  ", bg=bg,
-                            fg="#f1f2f6", font=self.f_item, padx=6, pady=4)
+        text = display_name(item["name"]) if count <= 1 else "%d 個項目" % count
+        lbl = self.tk.Label(g, text="  " + text + "  ", bg=bg,
+                            fg=TERM_FG, font=self.fm_item, padx=6, pady=4)
         img = self.icons.get(item["path"], item["is_dir"], bg)
         if img is not None:
             lbl.configure(image=img, compound="left")
@@ -1565,10 +1617,16 @@ class App:
             self.save_soon()
 
     def delete_item(self, fence, path):
-        if not self.mb.askyesno(APP, "把「%s」送到資源回收筒？" % os.path.basename(path)):
+        self.delete_items(fence, [path])
+
+    def delete_items(self, fence, paths):
+        if not paths:
+            return
+        what = ("「%s」" % os.path.basename(paths[0])) if len(paths) == 1 else "這 %d 個項目" % len(paths)
+        if not self.mb.askyesno(APP, "把%s送到資源回收筒？" % what):
             return
         try:
-            recycle([path])
+            recycle(paths)
         except OSError as e:
             self.mb.showwarning(APP, str(e))
         fence.refresh()
